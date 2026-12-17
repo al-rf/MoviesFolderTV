@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StrictMode
 import android.os.StatFs
+import android.util.Size
 import android.provider.MediaStore
 import android.view.Gravity
 import android.widget.LinearLayout
@@ -253,16 +254,37 @@ class MainActivity : Activity() {
         row.addView(makeActionButton("Delete", destructive = true) { confirmDelete(name,uri) },LinearLayout.LayoutParams(-2,dp(48)))
         list.addView(row,LinearLayout.LayoutParams(-1,-2))
 
-        // Extract a representative frame off the UI thread; failures leave a clean placeholder.
+        // Ask Android's MediaStore thumbnail provider first. This is more reliable
+        // on Android TV devices than decoding arbitrary files directly with
+        // MediaMetadataRetriever (which can return black frames for some codecs).
         thumbnailExecutor.execute {
             var bitmap: Bitmap? = null
-            val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(path)
-                bitmap = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    bitmap = contentResolver.loadThumbnail(uri, Size(dp(336), dp(198)), null)
+                } else {
+                    val videoId = android.content.ContentUris.parseId(uri)
+                    @Suppress("DEPRECATION")
+                    bitmap = MediaStore.Video.Thumbnails.getThumbnail(
+                        contentResolver, videoId, MediaStore.Video.Thumbnails.MINI_KIND, null
+                    )
+                }
             } catch (_: Exception) {
-            } finally {
-                try { retriever.release() } catch (_: Exception) {}
+                // Fallback for providers that do not generate a thumbnail.
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(path)
+                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    val candidates = listOf(5_000L, durationMs / 3, 1_000L, 0L)
+                    for (timeMs in candidates.distinct()) {
+                        if (timeMs < 0L || (durationMs > 0L && timeMs >= durationMs)) continue
+                        val frame = retriever.getFrameAtTime(timeMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (frame != null) { bitmap = frame; break }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
+                }
             }
             val result = bitmap
             if (result != null) runOnUiThread {

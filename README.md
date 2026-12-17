@@ -1,8 +1,8 @@
-# Movies Folder TV v1.3
+# Movies Folder TV v1.4
 
 This update adds a polished launcher icon and much clearer Android TV remote focus feedback.
 
-## What's new in v1.3
+## What's new in v1.4
 
 - New dark, metallic film-and-play launcher icon, including Android adaptive icon resources.
 - Refresh and Delete are now large, custom TV-friendly controls rather than low-contrast default Android buttons.
@@ -35,3 +35,6 @@ adb install app-debug.apk
 ```
 
 Uninstalling the app does not delete videos in `/sdcard/Movies/`.
+
+
+Version 1.4 refreshes the launcher icon with a vibrant, abstract glass-gradient play mark.

@@ -1,29 +1,28 @@
-# Movies Folder TV v1.1
+# Movies Folder TV v1.2
 
-This version scans the TV's `Movies/` directory whenever the app opens or resumes, and includes a Refresh button. It asks Android's media scanner to index files before listing them from MediaStore.
+Changes:
+- Explicitly launches the TCL video activity found on your TV: `com.tcl.ui_mediaCenter/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`.
+- Adds a Delete button beside each video, with an in-app confirmation. Android 11+ also shows its own system deletion confirmation.
+- Retains automatic scanning and the Refresh button.
 
-## Update your existing GitHub repository
-
-Extract this ZIP. Copy the contents into your existing `MoviesFolderTV` repository, replacing the old files. Preserve the `.github/workflows/build-apk.yml` file. Then from the repository folder run:
+## Update your local GitHub project
+Extract this ZIP, copy its contents over your existing local project folder, then run:
 
 ```bash
 git add .
-git commit -m "Add automatic scan and refresh button"
+git commit -m "Force TCL player and add delete"
 git push
 ```
 
-GitHub Actions will automatically build the updated APK.
+GitHub Actions builds the new APK. Download the `Movies-TV-debug-apk` artifact from the latest successful run and extract it.
 
-## Download and install
-
-In the GitHub repository, open **Actions**, select the latest successful **Build Movies APK** run, and download the **Movies-TV-debug-apk** artifact. Extract it, then install:
+## Install on the TV
 
 ```bash
-adb install -r app-debug.apk
+adb uninstall com.example.moviesfoldertv
+adb install app-debug.apk
 ```
 
-The app's version is now 1.1. It will replace version 1.0 while keeping the same package name.
+Important: each GitHub-hosted debug build gets a fresh debug signing key. Uninstall the previous app before installing this new APK, or Android may report `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. This removes the app, not your videos in `/sdcard/Movies/`.
 
-## Notes
-
-The app scans regular files in `/sdcard/Movies/` using Android's MediaScannerConnection, then queries MediaStore for video entries in `Movies/`. The selected video is handed to the TV's installed player.
+Playback is directed explicitly to the TCL activity identified from your device's package dump and receives the MediaStore content URI with read permission. If the TCL firmware requires a private URI format or extras, we may need one more device-specific adjustment.

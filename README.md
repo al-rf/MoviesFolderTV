@@ -1,28 +1,37 @@
-# Movies Folder TV v1.2
+# Movies Folder TV v1.3
 
-Changes:
-- Explicitly launches the TCL video activity found on your TV: `com.tcl.ui_mediaCenter/com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`.
-- Adds a Delete button beside each video, with an in-app confirmation. Android 11+ also shows its own system deletion confirmation.
-- Retains automatic scanning and the Refresh button.
+This update adds a polished launcher icon and much clearer Android TV remote focus feedback.
 
-## Update your local GitHub project
-Extract this ZIP, copy its contents over your existing local project folder, then run:
+## What's new in v1.3
+
+- New dark, metallic film-and-play launcher icon, including Android adaptive icon resources.
+- Refresh and Delete are now large, custom TV-friendly controls rather than low-contrast default Android buttons.
+- Focused controls use a bright red fill, a white outline, and a slight scale/elevation effect so the remote's current selection is obvious.
+- Video rows also receive a clear focus treatment.
+- The video list is scrollable and allows focus effects to render without clipping.
+- Existing refresh, delete, and TCL native-player behavior is retained.
+
+## Build
+
+This is the source project for the existing GitHub Actions workflow. Extract the ZIP and copy its contents over your existing `MoviesFolderTV-cloud-build` project folder, including the hidden `.github` folder.
+
+Then from that project folder run:
 
 ```bash
 git add .
-git commit -m "Force TCL player and add delete"
+git commit -m "Add launcher icon and clearer TV focus styles"
 git push
 ```
 
-GitHub Actions builds the new APK. Download the `Movies-TV-debug-apk` artifact from the latest successful run and extract it.
+In GitHub, open **Actions**, select the latest successful **Build Movies APK** run, and download the `Movies-TV-debug-apk` artifact. Extract `app-debug.apk`.
 
 ## Install on the TV
+
+Because GitHub-hosted debug builds use a temporary signing key, uninstall the previous app before installing this build:
 
 ```bash
 adb uninstall com.example.moviesfoldertv
 adb install app-debug.apk
 ```
 
-Important: each GitHub-hosted debug build gets a fresh debug signing key. Uninstall the previous app before installing this new APK, or Android may report `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. This removes the app, not your videos in `/sdcard/Movies/`.
-
-Playback is directed explicitly to the TCL activity identified from your device's package dump and receives the MediaStore content URI with read permission. If the TCL firmware requires a private URI format or extras, we may need one more device-specific adjustment.
+Uninstalling the app does not delete videos in `/sdcard/Movies/`.

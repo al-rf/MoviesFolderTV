@@ -6,6 +6,9 @@ import android.app.AlertDialog
 import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -14,16 +17,16 @@ import android.os.Environment
 import android.os.StrictMode
 import android.provider.MediaStore
 import android.view.Gravity
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.ScrollView
 import java.io.File
 
 class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var status: TextView
-    private lateinit var refreshButton: Button
+    private lateinit var refreshButton: TextView
     companion object {
         private const val PERMISSION_REQUEST = 42
         private const val DELETE_REQUEST = 43
@@ -38,15 +41,73 @@ class MainActivity : Activity() {
         if (::list.isInitialized && hasReadPermission()) scanAndRefresh()
     }
     private fun buildScreen() {
-        val root = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(36,22,36,22); setBackgroundColor(0xFF101010.toInt()) }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(36), dp(22), dp(36), dp(22))
+            setBackgroundColor(0xFF101010.toInt())
+            clipChildren = false
+            clipToPadding = false
+        }
         root.addView(TextView(this).apply { text="Movies"; textSize=30f; setTextColor(-1); setPadding(0,0,0,8) })
-        refreshButton = Button(this).apply { text="Refresh"; isFocusable=true; setOnClickListener { scanAndRefresh() } }
-        root.addView(refreshButton, LinearLayout.LayoutParams(-2,-2))
+        refreshButton = makeActionButton("↻   Refresh", destructive = false) { scanAndRefresh() }
+        root.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(52)))
         status = TextView(this).apply { text="Looking for videos…"; textSize=17f; setTextColor(0xFFBBBBBB.toInt()); setPadding(0,8,0,12) }
         root.addView(status)
-        list = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
-        root.addView(list); setContentView(root)
+        list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            clipChildren = false
+            clipToPadding = false
+            addView(list)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        refreshButton.post { refreshButton.requestFocus() }
     }
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun focusBackground(focused: Boolean, destructive: Boolean): GradientDrawable {
+        val fill = when {
+            focused -> if (destructive) 0xFFE53935.toInt() else 0xFFD71920.toInt()
+            destructive -> 0xFF342020.toInt()
+            else -> 0xFF24272B.toInt()
+        }
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(9).toFloat()
+            setColor(fill)
+            setStroke(dp(if (focused) 3 else 1), if (focused) Color.WHITE else 0xFF666B70.toInt())
+        }
+    }
+
+    private fun makeActionButton(label: String, destructive: Boolean, action: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 16f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            minWidth = dp(if (destructive) 92 else 132)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            background = focusBackground(false, destructive)
+            setOnFocusChangeListener { v, focused ->
+                v.background = focusBackground(focused, destructive)
+                v.scaleX = if (focused) 1.07f else 1f
+                v.scaleY = if (focused) 1.07f else 1f
+                v.elevation = if (focused) dp(10).toFloat() else 0f
+                v.alpha = if (focused) 1f else 0.92f
+            }
+            setOnClickListener { action() }
+        }
+    }
+
     private fun hasReadPermission(): Boolean = if (Build.VERSION.SDK_INT >= 33) {
         checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
     } else {
@@ -92,13 +153,27 @@ class MainActivity : Activity() {
         } catch(e:Exception){ status.text="Couldn't read Movies folder: ${e.localizedMessage?:"unknown error"}" }
     }
     private fun addVideoRow(name:String,uri:Uri,mime:String,path:String) {
-        val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL; setPadding(0,3,0,3) }
+        val row=LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, dp(3))
+            clipChildren = false
+            clipToPadding = false
+        }
         val play=TextView(this).apply {
-            text=name; textSize=20f; setTextColor(-1); gravity=Gravity.CENTER_VERTICAL; setPadding(16,13,12,13); isFocusable=true; isFocusableInTouchMode=true
-            background=getDrawable(android.R.drawable.list_selector_background); setOnClickListener { openInTclPlayer(File(path),mime) }
+            text=name; textSize=20f; setTextColor(Color.WHITE); gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(16),dp(13),dp(12),dp(13)); isFocusable=true; isFocusableInTouchMode=true
+            background = focusBackground(false, destructive = false)
+            setOnFocusChangeListener { v, focused ->
+                v.background = focusBackground(focused, destructive = false)
+                v.scaleX = if (focused) 1.015f else 1f
+                v.scaleY = if (focused) 1.035f else 1f
+                v.elevation = if (focused) dp(8).toFloat() else 0f
+            }
+            setOnClickListener { openInTclPlayer(File(path),mime) }
         }
         row.addView(play,LinearLayout.LayoutParams(0,-2,1f))
-        row.addView(Button(this).apply { text="Delete"; isFocusable=true; setOnClickListener { confirmDelete(name,uri) } },LinearLayout.LayoutParams(-2,-2))
+        row.addView(makeActionButton("Delete", destructive = true) { confirmDelete(name,uri) },LinearLayout.LayoutParams(-2,dp(48)))
         list.addView(row,LinearLayout.LayoutParams(-1,-2))
     }
     private fun openInTclPlayer(file:File,mime:String) {

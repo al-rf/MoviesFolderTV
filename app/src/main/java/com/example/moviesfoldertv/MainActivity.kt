@@ -151,7 +151,7 @@ class MainActivity : Activity() {
     }
     private fun movieCard(movie:Movie,key:String):View{val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(8),dp(8),dp(8),dp(9));background=bg(0xFF151E30.toInt(),16,1);clipChildren=false;clipToPadding=false}
         val poster=ImageView(this).apply{scaleType=ImageView.ScaleType.CENTER_CROP;setBackgroundColor(0xFF293650.toInt());layoutParams=LinearLayout.LayoutParams(-1,dp(174));setImageResource(android.R.drawable.ic_media_play)};card.addView(poster)
-        val title=text(movie.nameWithoutExtension(),15f,Color.WHITE,true).apply{maxLines=2;tag=movie.name;setPadding(dp(2),dp(8),dp(2),dp(2))};card.addView(title)
+        val title=text(movie.name.nameWithoutExtension(),15f,Color.WHITE,true).apply{maxLines=2;tag=movie.name;setPadding(dp(2),dp(8),dp(2),dp(2))};card.addView(title)
         card.addView(text(formatBytes(movie.bytes),12f,0xFF9BA9C4.toInt()).apply{setPadding(dp(2),0,0,dp(8))})
         val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
         val play=button("▶  Play",{openInTclPlayer(File(movie.path),movie.mime)});actions.addView(play,LinearLayout.LayoutParams(0,dp(40),1f))

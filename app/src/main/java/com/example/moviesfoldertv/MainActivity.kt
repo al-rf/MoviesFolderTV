@@ -7,6 +7,9 @@ import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.widget.ImageView
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
@@ -24,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.widget.ScrollView
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var list: LinearLayout
@@ -31,6 +35,7 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: TextView
     private lateinit var storageText: TextView
     private lateinit var storageBar: ProgressBar
+    private val thumbnailExecutor = Executors.newSingleThreadExecutor()
     companion object {
         private const val PERMISSION_REQUEST = 42
         private const val DELETE_REQUEST = 43
@@ -190,13 +195,16 @@ class MainActivity : Activity() {
     private fun updateStorage(movieBytes: Long) {
         try {
             val stats = StatFs(Environment.getExternalStorageDirectory().absolutePath)
-            val total = stats.totalBytes
-            val free = stats.availableBytes
-            val usedPercent = if (total > 0L) (((total - free) * 100L) / total).toInt().coerceIn(0, 100) else 0
-            storageText.text = "Movies: ${formatBytes(movieBytes)}    ·    ${formatBytes(free)} free on TV"
+            val total = stats.totalBytes.coerceAtLeast(0L)
+            val free = stats.availableBytes.coerceIn(0L, total)
+            val used = (total - free).coerceAtLeast(0L)
+            val usedPercent = if (total > 0L) ((used.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100) else 0
+            storageText.text = "Movies: ${formatBytes(movieBytes)}   ·   TV used: ${formatBytes(used)} / ${formatBytes(total)}   ·   ${formatBytes(free)} free"
+            storageBar.isIndeterminate = false
+            storageBar.max = 100
             storageBar.progress = usedPercent
         } catch (_: Exception) {
-            storageText.text = "Movies: ${formatBytes(movieBytes)}"
+            storageText.text = "Movies: ${formatBytes(movieBytes)}   ·   TV storage unavailable"
             storageBar.progress = 0
         }
     }
@@ -210,13 +218,20 @@ class MainActivity : Activity() {
         val row=LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(3), 0, dp(3))
+            setPadding(0, dp(5), 0, dp(5))
             clipChildren = false
             clipToPadding = false
         }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(0xFF30343A.toInt())
+            contentDescription = "Thumbnail for $name"
+        }
+        row.addView(thumb, LinearLayout.LayoutParams(dp(112), dp(66)).apply { rightMargin = dp(12) })
+        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         val play=TextView(this).apply {
-            text=name; textSize=20f; setTextColor(Color.WHITE); gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(16),dp(13),dp(12),dp(13)); isFocusable=true; isFocusableInTouchMode=true
+            text=name; textSize=18f; setTextColor(Color.WHITE); gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(16),dp(8),dp(12),dp(4)); isFocusable=true; isFocusableInTouchMode=true
             background = focusBackground(false, destructive = false)
             setOnFocusChangeListener { v, focused ->
                 v.background = focusBackground(focused, destructive = false)
@@ -226,9 +241,34 @@ class MainActivity : Activity() {
             }
             setOnClickListener { openInTclPlayer(File(path),mime) }
         }
-        row.addView(play,LinearLayout.LayoutParams(0,-2,1f))
+        val sizeText = TextView(this).apply {
+            text = formatBytes(File(path).length())
+            textSize = 13f
+            setTextColor(0xFFAAAAAA.toInt())
+            setPadding(dp(16), 0, dp(12), dp(7))
+        }
+        info.addView(play)
+        info.addView(sizeText)
+        row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(makeActionButton("Delete", destructive = true) { confirmDelete(name,uri) },LinearLayout.LayoutParams(-2,dp(48)))
         list.addView(row,LinearLayout.LayoutParams(-1,-2))
+
+        // Extract a representative frame off the UI thread; failures leave a clean placeholder.
+        thumbnailExecutor.execute {
+            var bitmap: Bitmap? = null
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(path)
+                bitmap = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+            } finally {
+                try { retriever.release() } catch (_: Exception) {}
+            }
+            val result = bitmap
+            if (result != null) runOnUiThread {
+                if (!isFinishing && thumb.parent != null) thumb.setImageBitmap(result)
+            }
+        }
     }
     private fun openInTclPlayer(file:File,mime:String) {
         // This TCL firmware registers its native player for file:// video intents.

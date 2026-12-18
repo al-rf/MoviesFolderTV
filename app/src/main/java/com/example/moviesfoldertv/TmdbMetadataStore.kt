@@ -28,7 +28,16 @@ class TmdbMetadataStore(context: Context) {
         val year: Int,
         val runtimeMinutes: Int,
         val artworkFile: String,
-        val checkedAtMs: Long
+        val isBackdrop: Boolean,
+        val checkedAtMs: Long,
+        val voteAverage: Double = 0.0,
+        val voteCount: Int = 0,
+        val certification: String = "",
+        val genres: String = "",
+        val tagline: String = "",
+        val overview: String = "",
+        val director: String = "",
+        val cast: String = ""
     )
 
     private data class Candidate(
@@ -51,16 +60,24 @@ class TmdbMetadataStore(context: Context) {
         val runtimeMinutes: Int,
         val backdropPath: String,
         val posterPath: String,
-        val runtimeDiff: Int
+        val runtimeDiff: Int,
+        val voteAverage: Double = 0.0,
+        val voteCount: Int = 0,
+        val certification: String = "",
+        val genres: String = "",
+        val tagline: String = "",
+        val overview: String = "",
+        val director: String = "",
+        val cast: String = ""
     )
 
-    private val cacheFile = File(context.filesDir, "tmdb_cache_v1.json")
+    private val cacheFile = File(context.filesDir, "tmdb_cache_v3.json")
     private val artDir = File(context.filesDir, "tmdb_art").apply { mkdirs() }
     private val cache = HashMap<String, TmdbEntry>()
 
     companion object {
         private const val API_BASE = "https://api.themoviedb.org/3"
-        private const val IMG_BACKDROP_BASE = "https://image.tmdb.org/t/p/w500"
+        private const val IMG_BACKDROP_BASE = "https://image.tmdb.org/t/p/w1280"
         private const val IMG_POSTER_BASE = "https://image.tmdb.org/t/p/w342"
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 6_000
@@ -90,11 +107,16 @@ class TmdbMetadataStore(context: Context) {
     @Synchronized
     fun getCached(key: String): TmdbEntry? = cache[key]
 
-    fun loadArtworkBitmap(entry: TmdbEntry?, targetW: Int, targetH: Int): Bitmap? {
+    fun loadArtworkBitmap(
+        entry: TmdbEntry?,
+        targetW: Int,
+        targetH: Int,
+        config: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
         if (entry == null || !entry.matched || entry.artworkFile.isEmpty()) return null
         val file = File(artDir, entry.artworkFile)
         if (!file.exists() || !file.isFile || file.length() <= 0L) return null
-        return decodeSampledFile(file, targetW, targetH)
+        return decodeSampledFile(file, targetW, targetH, config)
     }
 
     @Synchronized
@@ -164,7 +186,7 @@ class TmdbMetadataStore(context: Context) {
 
         val cleanQuery = queryTitle.trim()
         if (cleanQuery.length < 2 || CAMERA_NAME_REGEX.containsMatchIn(rawFilename.substringBeforeLast('.', rawFilename))) {
-            val miss = TmdbEntry(false, 0, "", 0, 0, "", now)
+            val miss = TmdbEntry(false, 0, "", 0, 0, "", false, now)
             putAndSave(key, miss)
             return miss
         }
@@ -183,7 +205,7 @@ class TmdbMetadataStore(context: Context) {
         }
 
         if (candidates.isEmpty()) {
-            val miss = TmdbEntry(false, 0, "", 0, 0, "", now)
+            val miss = TmdbEntry(false, 0, "", 0, 0, "", false, now)
             putAndSave(key, miss)
             return miss
         }
@@ -194,15 +216,16 @@ class TmdbMetadataStore(context: Context) {
             if (hadTransientFailure) {
                 return existing // Do not cache transient /movie/{id} network failures
             }
-            val miss = TmdbEntry(false, 0, "", 0, 0, "", now)
+            val miss = TmdbEntry(false, 0, "", 0, 0, "", false, now)
             putAndSave(key, miss)
             return miss
         }
 
-        // Step 3: Download 16:9 backdrop (or poster fallback) into local filesDir cache
+        // Step 3: Download full-size 16:9 backdrop (w1280) or poster fallback (w342)
         val movieId = winner.candidate.id
-        val artworkFile = downloadBestArtwork(movieId, winner.backdropPath, winner.posterPath)
-        val displayTitle = if (winner.year > 0) "${winner.title} (${winner.year})" else winner.title
+        val (artworkFile, isBackdrop) = downloadBestArtwork(movieId, winner.backdropPath, winner.posterPath)
+        // v2.9: keep the headline pure official title (year lives in the Info panel).
+        val displayTitle = winner.title.trim()
 
         val entry = TmdbEntry(
             matched = true,
@@ -211,7 +234,16 @@ class TmdbMetadataStore(context: Context) {
             year = winner.year,
             runtimeMinutes = winner.runtimeMinutes,
             artworkFile = artworkFile,
-            checkedAtMs = now
+            isBackdrop = isBackdrop,
+            checkedAtMs = now,
+            voteAverage = winner.voteAverage,
+            voteCount = winner.voteCount,
+            certification = winner.certification,
+            genres = winner.genres,
+            tagline = winner.tagline,
+            overview = winner.overview,
+            director = winner.director,
+            cast = winner.cast
         )
         putAndSave(key, entry)
         return entry
@@ -230,7 +262,7 @@ class TmdbMetadataStore(context: Context) {
     }
 
     private fun fetchMovieDetails(movieId: Int): JSONObject? {
-        val url = "$API_BASE/movie/$movieId?language=en-US"
+        val url = "$API_BASE/movie/$movieId?language=en-US&append_to_response=release_dates,credits"
         val body = httpGetString(url) ?: return null
         return try {
             JSONObject(body)
@@ -307,15 +339,7 @@ class TmdbMetadataStore(context: Context) {
             val details = fetchMovieDetails(top.id) ?: return null to true
             val rt = details.optInt("runtime", 0)
             if (rt <= 0 || abs(rt - videoDurationMin) > 4) return null to false
-            return DetailedCandidate(
-                candidate = top,
-                title = details.optString("title", top.title).takeIf { it.isNotEmpty() && it != "null" } ?: top.title,
-                year = details.optString("release_date", "").take(4).toIntOrNull() ?: top.year,
-                runtimeMinutes = rt,
-                backdropPath = details.optString("backdrop_path", top.backdropPath).takeIf { it.isNotEmpty() && it != "null" } ?: top.backdropPath,
-                posterPath = details.optString("poster_path", top.posterPath).takeIf { it.isNotEmpty() && it != "null" } ?: top.posterPath,
-                runtimeDiff = abs(rt - videoDurationMin)
-            ) to false
+            return buildDetailedCandidate(top, details, rt, abs(rt - videoDurationMin)) to false
         }
 
         // Main path: verify runtime for every top candidate so no-year titles & remakes resolve cleanly.
@@ -335,17 +359,7 @@ class TmdbMetadataStore(context: Context) {
                 val diff = abs(rt - videoDurationMin)
                 val tolerance = maxOf(6, (rt * 0.06).toInt())
                 if (diff <= tolerance) {
-                    verified.add(
-                        DetailedCandidate(
-                            candidate = cand,
-                            title = details.optString("title", cand.title).takeIf { it.isNotEmpty() && it != "null" } ?: cand.title,
-                            year = details.optString("release_date", "").take(4).toIntOrNull() ?: cand.year,
-                            runtimeMinutes = rt,
-                            backdropPath = details.optString("backdrop_path", cand.backdropPath).takeIf { it.isNotEmpty() && it != "null" } ?: cand.backdropPath,
-                            posterPath = details.optString("poster_path", cand.posterPath).takeIf { it.isNotEmpty() && it != "null" } ?: cand.posterPath,
-                            runtimeDiff = diff
-                        )
-                    )
+                    verified.add(buildDetailedCandidate(cand, details, rt, diff))
                 }
             }
             if (verified.isEmpty()) return null to (hadFailure && !fetchedAny)
@@ -368,6 +382,11 @@ class TmdbMetadataStore(context: Context) {
             else -> null
         } ?: return null to false
 
+        val details = fetchMovieDetails(chosen.id)
+        if (details != null) {
+            val rt = details.optInt("runtime", 0)
+            return buildDetailedCandidate(chosen, details, rt, 0) to false
+        }
         return DetailedCandidate(
             candidate = chosen,
             title = chosen.title,
@@ -379,32 +398,137 @@ class TmdbMetadataStore(context: Context) {
         ) to false
     }
 
-    private fun downloadBestArtwork(movieId: Int, backdropPath: String, posterPath: String): String {
-        val (url, filename) = when {
-            backdropPath.isNotEmpty() -> "$IMG_BACKDROP_BASE$backdropPath" to "${movieId}_bd.jpg"
-            posterPath.isNotEmpty() -> "$IMG_POSTER_BASE$posterPath" to "${movieId}_ps.jpg"
-            else -> return ""
-        }
-        val target = File(artDir, filename)
-        if (target.exists() && target.length() > 0L) return filename
-
-        val bytes = httpGetBytes(url) ?: return ""
-        if (bytes.size < 512) return ""
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
-
-        return try {
-            val tmp = File(artDir, "$filename.tmp")
-            tmp.writeBytes(bytes)
-            if (target.exists()) target.delete()
-            if (tmp.renameTo(target)) filename else {
-                tmp.delete()
-                ""
+    private fun buildDetailedCandidate(
+        cand: Candidate,
+        details: JSONObject,
+        runtimeMinutes: Int,
+        runtimeDiff: Int
+    ): DetailedCandidate {
+        val genresList = mutableListOf<String>()
+        val genresArr = details.optJSONArray("genres")
+        if (genresArr != null) {
+            for (i in 0 until minOf(genresArr.length(), 3)) {
+                val name = genresArr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+                if (name.isNotEmpty() && name != "null") {
+                    genresList.add(name)
+                }
             }
-        } catch (_: Exception) {
-            ""
         }
+
+        val tagline = details.optString("tagline", "").takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val overview = details.optString("overview", "").takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val voteAvg = details.optDouble("vote_average", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val voteCnt = details.optInt("vote_count", cand.voteCount).coerceAtLeast(0)
+
+        val certification = extractCertification(details.optJSONObject("release_dates"))
+
+        var director = ""
+        val castList = mutableListOf<String>()
+        val credits = details.optJSONObject("credits")
+        if (credits != null) {
+            val crewArr = credits.optJSONArray("crew")
+            if (crewArr != null) {
+                for (i in 0 until crewArr.length()) {
+                    val member = crewArr.optJSONObject(i) ?: continue
+                    if (member.optString("job", "") == "Director") {
+                        val name = member.optString("name", "").trim()
+                        if (name.isNotEmpty() && name != "null") {
+                            director = name
+                            break
+                        }
+                    }
+                }
+            }
+            val castArr = credits.optJSONArray("cast")
+            if (castArr != null) {
+                for (i in 0 until minOf(castArr.length(), 4)) {
+                    val name = castArr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+                    if (name.isNotEmpty() && name != "null") {
+                        castList.add(name)
+                    }
+                }
+            }
+        }
+
+        return DetailedCandidate(
+            candidate = cand,
+            title = details.optString("title", cand.title).takeIf { it.isNotEmpty() && it != "null" } ?: cand.title,
+            year = details.optString("release_date", "").take(4).toIntOrNull() ?: cand.year,
+            runtimeMinutes = runtimeMinutes,
+            backdropPath = details.optString("backdrop_path", cand.backdropPath).takeIf { it.isNotEmpty() && it != "null" } ?: cand.backdropPath,
+            posterPath = details.optString("poster_path", cand.posterPath).takeIf { it.isNotEmpty() && it != "null" } ?: cand.posterPath,
+            runtimeDiff = runtimeDiff,
+            voteAverage = voteAvg,
+            voteCount = voteCnt,
+            certification = certification,
+            genres = genresList.joinToString(", "),
+            tagline = tagline,
+            overview = overview,
+            director = director,
+            cast = castList.joinToString(", ")
+        )
+    }
+
+    private fun extractCertification(releaseDates: JSONObject?): String {
+        val results = releaseDates?.optJSONArray("results") ?: return ""
+        var fallback = ""
+        for (i in 0 until results.length()) {
+            val country = results.optJSONObject(i) ?: continue
+            val iso = country.optString("iso_3166_1", "")
+            val dates = country.optJSONArray("release_dates") ?: continue
+            var found = ""
+            for (j in 0 until dates.length()) {
+                val entry = dates.optJSONObject(j) ?: continue
+                val cert = entry.optString("certification", "").trim()
+                if (cert.isNotEmpty() && cert != "null") {
+                    val releaseType = entry.optInt("type", 0)
+                    // Prefer theatrical (3) / digital (4) rating entries
+                    if (releaseType == 3 || releaseType == 4) {
+                        found = cert
+                        break
+                    } else if (found.isEmpty()) {
+                        found = cert
+                    }
+                }
+            }
+            if (iso == "US" && found.isNotEmpty()) return found
+            if (fallback.isEmpty() && found.isNotEmpty()) fallback = found
+        }
+        return fallback
+    }
+
+    private fun downloadBestArtwork(movieId: Int, backdropPath: String, posterPath: String): Pair<String, Boolean> {
+        val candidates = mutableListOf<Triple<String, String, Boolean>>()
+        if (backdropPath.isNotEmpty()) {
+            candidates.add(Triple("$IMG_BACKDROP_BASE$backdropPath", "${movieId}_bd1280.jpg", true))
+        }
+        if (posterPath.isNotEmpty()) {
+            candidates.add(Triple("$IMG_POSTER_BASE$posterPath", "${movieId}_ps.jpg", false))
+        }
+        for ((url, filename, isBackdrop) in candidates) {
+            val target = File(artDir, filename)
+            if (target.exists() && target.length() > 0L) return filename to isBackdrop
+
+            val bytes = httpGetBytes(url) ?: continue
+            if (bytes.size < 512) continue
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
+
+            val saved = try {
+                val tmp = File(artDir, "$filename.tmp")
+                tmp.writeBytes(bytes)
+                if (target.exists()) target.delete()
+                if (tmp.renameTo(target)) true else {
+                    tmp.delete()
+                    false
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (saved) return filename to isBackdrop
+        }
+        return "" to false
     }
 
     private fun computeTitleScore(normQuery: String, normCandidate: String): Double {
@@ -507,7 +631,12 @@ class TmdbMetadataStore(context: Context) {
         }
     }
 
-    private fun decodeSampledFile(file: File, targetW: Int, targetH: Int): Bitmap? {
+    private fun decodeSampledFile(
+        file: File,
+        targetW: Int,
+        targetH: Int,
+        config: Bitmap.Config
+    ): Bitmap? {
         return try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, opts)
@@ -517,7 +646,7 @@ class TmdbMetadataStore(context: Context) {
             }
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = config
             }
             BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
         } catch (_: Exception) {
@@ -546,7 +675,16 @@ class TmdbMetadataStore(context: Context) {
                     year = obj.optInt("year", 0),
                     runtimeMinutes = obj.optInt("runtimeMinutes", 0),
                     artworkFile = obj.optString("artworkFile", ""),
-                    checkedAtMs = obj.optLong("checkedAtMs", 0L)
+                    isBackdrop = obj.optBoolean("isBackdrop", obj.optString("artworkFile", "").contains("_bd")),
+                    checkedAtMs = obj.optLong("checkedAtMs", 0L),
+                    voteAverage = obj.optDouble("voteAverage", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                    voteCount = obj.optInt("voteCount", 0),
+                    certification = obj.optString("certification", ""),
+                    genres = obj.optString("genres", ""),
+                    tagline = obj.optString("tagline", ""),
+                    overview = obj.optString("overview", ""),
+                    director = obj.optString("director", ""),
+                    cast = obj.optString("cast", "")
                 )
             }
         } catch (_: Exception) {
@@ -567,7 +705,16 @@ class TmdbMetadataStore(context: Context) {
                         put("year", v.year)
                         put("runtimeMinutes", v.runtimeMinutes)
                         put("artworkFile", v.artworkFile)
+                        put("isBackdrop", v.isBackdrop)
                         put("checkedAtMs", v.checkedAtMs)
+                        put("voteAverage", v.voteAverage)
+                        put("voteCount", v.voteCount)
+                        put("certification", v.certification)
+                        put("genres", v.genres)
+                        put("tagline", v.tagline)
+                        put("overview", v.overview)
+                        put("director", v.director)
+                        put("cast", v.cast)
                     }
                 )
             }

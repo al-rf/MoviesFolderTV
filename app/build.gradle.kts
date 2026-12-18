@@ -1,7 +1,26 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+val tmdbApiKey: String = (
+    System.getenv("TMDB_API_KEY")
+        ?: localProps.getProperty("tmdb.apiKey")
+        ?: ""
+).trim()
+
+val escapedTmdbKey: String = tmdbApiKey
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.example.moviesfoldertv"
@@ -11,8 +30,13 @@ android {
         applicationId = "com.example.moviesfoldertv"
         minSdk = 23
         targetSdk = 32
-        versionCode = 17
-        versionName = "2.6"
+        versionCode = 18
+        versionName = "2.7"
+        buildConfigField("String", "TMDB_API_KEY", "\"$escapedTmdbKey\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

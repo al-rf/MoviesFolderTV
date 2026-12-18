@@ -1,13 +1,20 @@
-# Movies TV app v2.6
+# Movies TV app v2.7
 
 Simple Android TV movie list for `/sdcard/Movies`.
 
-## v2.6 changes
-- **Live folder watching:** Uses `FileObserver` on `/sdcard/Movies` (plus direct subdirectories) with transfer-stability checks so copied/deleted videos appear or disappear automatically without half-copied files showing up early.
-- **Live "Ends at" time:** Focused movie cards show when playback will finish (respecting the TV's 12h/24h clock setting), updated every minute on the minute.
-- **Ambient thumbnail glow:** Extracts a balanced dominant color from each movie thumbnail (cached in memory) and smoothly crossfades a subtle radial glow behind the list while gently tinting the opaque top bar.
-- **Animated hover previews:** Pausing on a movie card for ~0.9s loads 3 alternate frames on a dedicated background thread and gently crossfades them with subtle zoom, cancelling immediately on scroll.
-- Keeps v2.5 embedded MKV subtitle detection (`MediaExtractor` + Matroska EBML fallback), aligned 3-color storage bar, locked Sort button width, relative dates in `Recent` mode, and trimmed `mdpi`–`xxhdpi` full-bleed 16:9 TCL banner.
+## v2.7 changes
+- **TMDB movie recognition (no filename year required):** Looks up movies on TMDB and verifies candidates against the video file's actual runtime (`durationMs` vs TMDB `runtime`) so movies without a year in the filename—and remakes—resolve accurately while home videos stay untouched.
+- **Official titles & 16:9 artwork:** Matched movies display TMDB's official `Title (Year)` formatting and crisp cached 16:9 backdrop artwork (poster fallback if no backdrop exists). Raw filenames remain shown underneath, and hover previews still crossfade through real video frames.
+- **Offline cache:** Matched metadata (`filesDir/tmdb_cache_v1.json`) and artwork JPEGs (`filesDir/tmdb_art/`) are cached locally for instant offline browsing and cleaned up automatically when a video is deleted.
+- Keeps v2.6 live folder watching (`FileObserver`), live "Ends at" clock, ambient thumbnail glow, animated multi-frame hover previews, v2.5 embedded MKV subtitle detection, 3-color storage bar, locked Sort button width, and full-bleed 16:9 TCL banner.
+
+## Optional TMDB setup (GitHub Actions secret)
+No API key is hardcoded in source control.
+1. Create a free TMDB API key (v3 API key or v4 Read Access Token) at `themoviedb.org/settings/api`.
+2. In your GitHub repo, go to **Settings → Secrets and variables → Actions → New repository secret**.
+3. Name it `TMDB_API_KEY`, paste the key/token, and save.
+
+For local Gradle builds, you can also set `tmdb.apiKey=YOUR_KEY` in `local.properties` or export `TMDB_API_KEY`. If omitted, the app compiles and runs normally using local filename cleaning and video frame thumbnails.
 
 ## Build
 Use the existing GitHub Actions workflow, or run `gradle --no-daemon assembleDebug` in this directory.

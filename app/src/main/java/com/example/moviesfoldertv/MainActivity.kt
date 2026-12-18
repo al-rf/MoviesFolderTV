@@ -116,11 +116,25 @@ class MainActivity : Activity() {
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val previewExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val tmdbExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val scanGeneration = AtomicInteger(0)
     private val previewToken = AtomicInteger(0)
     private val ambientGeneration = AtomicInteger(0)
     private val focusInterpolator = DecelerateInterpolator()
     private val videoMetaCache = ConcurrentHashMap<String, VideoMeta>()
+    private val tmdbAttemptedThisSession = ConcurrentHashMap.newKeySet<String>()
+    private lateinit var tmdbStore: TmdbMetadataStore
+    @Volatile
+    private var forceTmdbRetry = false
+
+    private val tmdbArtCache: LruCache<String, Bitmap> by lazy {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 10L).toInt().coerceIn(4096, 16384)
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
 
     private val thumbnailCache: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(4096, 24576)
@@ -201,6 +215,7 @@ class MainActivity : Activity() {
         private const val HOVER_PREVIEW_INTERVAL_MS = 1850L
         private const val AMBIENT_DEBOUNCE_MS = 90L
         private const val MIN_PREVIEW_DURATION_MS = 6_000L
+        private const val TAG_TMDB_ART = "tmdb_art"
         private const val TCL_PACKAGE = "com.tcl.ui_mediaCenter"
         private const val TCL_ACTIVITY = "com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
         private val VIDEO_EXTENSIONS = setOf(
@@ -254,6 +269,7 @@ class MainActivity : Activity() {
         } else {
             SortMode.ALPHABETIC
         }
+        tmdbStore = TmdbMetadataStore(applicationContext)
         buildScreen()
         requestPermissionsOrScan()
     }
@@ -294,7 +310,9 @@ class MainActivity : Activity() {
         ioExecutor.shutdownNow()
         thumbnailExecutor.shutdownNow()
         previewExecutor.shutdownNow()
+        tmdbExecutor.shutdownNow()
         thumbnailCache.evictAll()
+        tmdbArtCache.evictAll()
         previewCache.evictAll()
         super.onDestroy()
     }
@@ -500,12 +518,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun lookupTmdbEntry(item: VideoItem, durationMs: Long): TmdbMetadataStore.TmdbEntry? {
+        if (!::tmdbStore.isInitialized) return null
+        val key = tmdbStore.cacheKeyFor(item.name, item.sizeBytes, durationMs)
+        return tmdbStore.getCached(key)
+            ?: tmdbStore.findCachedForFile(item.name, item.sizeBytes)
+    }
+
+    private fun displayTitleFor(item: VideoItem): String {
+        val dur = if (item.durationMs > 0L) item.durationMs else videoMetaCache[cacheKey(item)]?.durationMs ?: 0L
+        val entry = lookupTmdbEntry(item, dur)
+        return if (entry != null && entry.matched && entry.displayTitle.isNotEmpty()) {
+            entry.displayTitle
+        } else {
+            item.cleanTitle
+        }
+    }
+
+    private fun preferredBaseBitmap(item: VideoItem, durationMs: Long): Bitmap? {
+        val entry = lookupTmdbEntry(item, durationMs)
+        if (entry != null && entry.matched && entry.artworkFile.isNotEmpty()) {
+            val art = tmdbArtCache.get(entry.artworkFile)
+            if (art != null && !art.isRecycled) return art
+        }
+        val local = thumbnailCache.get(cacheKey(item))
+        return if (local != null && !local.isRecycled) local else null
+    }
+
     private fun sortItems(items: List<VideoItem>): List<VideoItem> {
         return when (sortMode) {
-            SortMode.ALPHABETIC -> items.sortedBy { it.cleanTitle.lowercase(Locale.US) }
+            SortMode.ALPHABETIC -> items.sortedBy { displayTitleFor(it).lowercase(Locale.US) }
             SortMode.RECENT -> items.sortedWith(
                 compareByDescending<VideoItem> { it.modifiedMs }
-                    .thenBy { it.cleanTitle.lowercase(Locale.US) }
+                    .thenBy { displayTitleFor(it).lowercase(Locale.US) }
             )
         }
     }
@@ -981,9 +1026,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cleanMovieTitle(filename: String): String {
+    private fun splitTitleAndYear(filename: String): Pair<String, Int?> {
         var rawBase = filename.substringBeforeLast('.', filename).trim()
-        if (rawBase.isEmpty()) return filename
+        if (rawBase.isEmpty()) return filename to null
 
         // Strip trailing release group tags such as "-YIFY" or "-RARBG"
         rawBase = rawBase.replace(TRAILING_GROUP_REGEX, "")
@@ -1013,17 +1058,17 @@ class MainActivity : Activity() {
 
         normalized = normalized.replace(Regex("""\s+"""), " ").trim()
         val tokens = normalized.split(' ').filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return filename.substringBeforeLast('.', filename)
+        if (tokens.isEmpty()) return filename.substringBeforeLast('.', filename) to null
 
         val kept = mutableListOf<String>()
-        var yearFound: String? = null
+        var yearFound: Int? = null
 
         for ((idx, rawToken) in tokens.withIndex()) {
             val token = rawToken.trim('(', ')', '-', '–', '—', ' ')
             if (token.isEmpty()) continue
 
             if (idx > 0 && YEAR_REGEX.matches(token)) {
-                yearFound = token
+                yearFound = token.toIntOrNull()
                 break
             }
             if (RELEASE_TAG_REGEX.matches(token)) {
@@ -1037,7 +1082,12 @@ class MainActivity : Activity() {
         } else {
             filename.substringBeforeLast('.', filename)
         }
-        return if (yearFound != null) "$cleanBase ($yearFound)" else cleanBase
+        return cleanBase to yearFound
+    }
+
+    private fun cleanMovieTitle(filename: String): String {
+        val (title, year) = splitTitleAndYear(filename)
+        return if (year != null) "$title ($year)" else title
     }
 
     private fun formatResolution(widthPx: Int, heightPx: Int): String? {
@@ -1058,6 +1108,7 @@ class MainActivity : Activity() {
             requestPermissionsOrScan()
             return
         }
+        forceTmdbRetry = true
         refreshButton.isEnabled = false
         refreshButton.alpha = 0.65f
         subtitle.text = "Scanning /sdcard/Movies…"
@@ -1359,8 +1410,11 @@ class MainActivity : Activity() {
         val playCards = mutableListOf<View>()
         val deleteButtons = mutableListOf<TextView>()
 
+        val retryTmdb = forceTmdbRetry
+        forceTmdbRetry = false
+
         items.forEachIndexed { index, item ->
-            val (rowView, playCard, deleteBtn) = createVideoRow(item, index, items, generation)
+            val (rowView, playCard, deleteBtn) = createVideoRow(item, index, items, generation, retryTmdb)
             playCards.add(playCard)
             deleteButtons.add(deleteBtn)
             list.addView(rowView, LinearLayout.LayoutParams(-1, -2))
@@ -1453,7 +1507,8 @@ class MainActivity : Activity() {
         item: VideoItem,
         index: Int,
         allItems: List<VideoItem>,
-        generation: Int
+        generation: Int,
+        forceTmdb: Boolean
     ): Triple<View, View, TextView> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1500,6 +1555,12 @@ class MainActivity : Activity() {
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
         val effectiveW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
         val effectiveH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
+        val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
+        val initialDisplayTitle = if (cachedTmdb != null && cachedTmdb.matched && cachedTmdb.displayTitle.isNotEmpty()) {
+            cachedTmdb.displayTitle
+        } else {
+            item.cleanTitle
+        }
 
         val endsAtLabel = TextView(this).apply {
             textSize = 12.5f
@@ -1581,7 +1642,7 @@ class MainActivity : Activity() {
         }
 
         val cleanTitle = TextView(this).apply {
-            text = item.cleanTitle
+            text = initialDisplayTitle
             textSize = 18.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFAFAFA.toInt())
@@ -1660,7 +1721,7 @@ class MainActivity : Activity() {
         }
         row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(44)))
 
-        loadThumbnailAndMetaAsync(item, thumb, previewThumb, durationLabel, metaText, subBadge, generation)
+        loadThumbnailAndMetaAsync(item, thumb, previewThumb, cleanTitle, durationLabel, metaText, subBadge, generation, forceTmdb)
         return Triple(row, playCard, deleteBtn)
     }
 
@@ -1670,14 +1731,23 @@ class MainActivity : Activity() {
         item: VideoItem,
         thumb: ImageView,
         previewThumb: ImageView,
+        cleanTitle: TextView,
         durationLabel: TextView,
         metaText: TextView,
         subBadge: TextView,
-        generation: Int
+        generation: Int,
+        forceTmdb: Boolean
     ) {
         val key = cacheKey(item)
         val cachedBitmap = thumbnailCache.get(key)
         val cachedMeta = videoMetaCache[key]
+        val knownDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
+        val cachedTmdb = lookupTmdbEntry(item, knownDuration)
+        val cachedTmdbArt = if (cachedTmdb != null && cachedTmdb.matched && cachedTmdb.artworkFile.isNotEmpty()) {
+            tmdbArtCache.get(cachedTmdb.artworkFile)?.takeIf { !it.isRecycled }
+        } else {
+            null
+        }
         val subtitlesAlreadyChecked = cachedMeta?.subtitlesChecked == true
         val ambientAlreadyExtracted = (cachedMeta?.ambientColor ?: 0) != 0
         val hasCompleteMeta = (item.durationMs > 0L || (cachedMeta?.durationMs ?: 0L) > 0L) &&
@@ -1685,10 +1755,19 @@ class MainActivity : Activity() {
             subtitlesAlreadyChecked &&
             ambientAlreadyExtracted
 
-        if (cachedBitmap != null && !cachedBitmap.isRecycled) {
+        if (cachedTmdbArt != null) {
+            thumb.tag = TAG_TMDB_ART
+            thumb.setImageBitmap(cachedTmdbArt)
+            thumb.alpha = 1f
+        } else if (cachedBitmap != null && !cachedBitmap.isRecycled) {
+            thumb.tag = null
             thumb.setImageBitmap(cachedBitmap)
             thumb.alpha = 1f
-            if (hasCompleteMeta) return
+        }
+
+        if (hasCompleteMeta && (cachedTmdbArt != null || cachedBitmap != null && !cachedBitmap.isRecycled)) {
+            maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, knownDuration, generation, forceTmdb)
+            return
         }
 
         val targetW = dp(376)
@@ -1782,8 +1861,9 @@ class MainActivity : Activity() {
             if (finalBitmap != null && !finalBitmap.isRecycled && cachedBitmap == null) {
                 thumbnailCache.put(key, finalBitmap)
             }
+            val existingAmbient = videoMetaCache[key]?.ambientColor ?: 0
             val resolvedAmbient = when {
-                (cachedMeta?.ambientColor ?: 0) != 0 -> cachedMeta!!.ambientColor
+                existingAmbient != 0 -> existingAmbient
                 finalBitmap != null && !finalBitmap.isRecycled -> extractAmbientColor(finalBitmap)
                 else -> 0
             }
@@ -1806,7 +1886,7 @@ class MainActivity : Activity() {
                 if (generation != scanGeneration.get() || isFinishing || isDestroyed || thumb.parent == null) {
                     return@post
                 }
-                if (cachedBitmap == null && finalBitmap != null && !finalBitmap.isRecycled) {
+                if (thumb.tag != TAG_TMDB_ART && cachedBitmap == null && finalBitmap != null && !finalBitmap.isRecycled) {
                     thumb.alpha = 0f
                     thumb.setImageBitmap(finalBitmap)
                     thumb.animate().alpha(1f).setDuration(180L).start()
@@ -1826,7 +1906,7 @@ class MainActivity : Activity() {
                         focusedCardDurationMs = finalDuration
                         updateFocusedEndTime()
                     }
-                    if (finalAmbient != 0) {
+                    if (finalAmbient != 0 && thumb.tag != TAG_TMDB_ART) {
                         scheduleAmbientColor(finalAmbient)
                     }
                     if (durChanged && finalDuration >= MIN_PREVIEW_DURATION_MS &&
@@ -1835,6 +1915,110 @@ class MainActivity : Activity() {
                     ) {
                         scheduleHoverPreview(item, thumb, previewThumb, finalDuration)
                     }
+                }
+                maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, finalDuration, generation, forceTmdb)
+            }
+        }
+    }
+
+    private fun maybeResolveTmdbAsync(
+        item: VideoItem,
+        thumb: ImageView,
+        previewThumb: ImageView,
+        cleanTitle: TextView,
+        durationMs: Long,
+        generation: Int,
+        forceRetry: Boolean
+    ) {
+        if (!::tmdbStore.isInitialized || isFinishing || isDestroyed) return
+        val localKey = cacheKey(item)
+        val tmdbKey = tmdbStore.cacheKeyFor(item.name, item.sizeBytes, durationMs)
+        if (forceRetry) {
+            tmdbAttemptedThisSession.remove(tmdbKey)
+        }
+        val cachedEntry = tmdbStore.getCached(tmdbKey)
+            ?: tmdbStore.findCachedForFile(item.name, item.sizeBytes)
+        val needsArtLoad = cachedEntry != null &&
+            cachedEntry.matched &&
+            cachedEntry.artworkFile.isNotEmpty() &&
+            tmdbArtCache.get(cachedEntry.artworkFile)?.takeIf { !it.isRecycled } == null
+        val needsNetworkLookup = tmdbStore.isConfigured() &&
+            (forceRetry || tmdbAttemptedThisSession.add(tmdbKey))
+
+        if (!needsArtLoad && !needsNetworkLookup) return
+
+        val targetW = dp(376)
+        val targetH = dp(212)
+        tmdbExecutor.execute {
+            if (generation != scanGeneration.get() || isFinishing || isDestroyed) return@execute
+
+            val entry = if (needsNetworkLookup) {
+                val (queryTitle, filenameYear) = splitTitleAndYear(item.name)
+                tmdbStore.resolveAndCache(
+                    key = tmdbKey,
+                    rawFilename = item.name,
+                    queryTitle = queryTitle,
+                    filenameYear = filenameYear,
+                    durationMs = durationMs,
+                    forceRetryUnmatched = forceRetry
+                ) ?: cachedEntry
+            } else {
+                cachedEntry
+            }
+
+            if (entry == null || !entry.matched || generation != scanGeneration.get() || isFinishing || isDestroyed) {
+                return@execute
+            }
+
+            var artBitmap = if (entry.artworkFile.isNotEmpty()) {
+                tmdbArtCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
+            } else {
+                null
+            }
+            if (artBitmap == null && entry.artworkFile.isNotEmpty()) {
+                artBitmap = tmdbStore.loadArtworkBitmap(entry, targetW, targetH)
+                if (artBitmap != null && !artBitmap.isRecycled) {
+                    tmdbArtCache.put(entry.artworkFile, artBitmap)
+                }
+            }
+
+            val artAmbient = if (artBitmap != null && !artBitmap.isRecycled) {
+                extractAmbientColor(artBitmap)
+            } else {
+                0
+            }
+            if (artAmbient != 0) {
+                videoMetaCache[localKey]?.let { current ->
+                    videoMetaCache[localKey] = current.copy(ambientColor = artAmbient)
+                }
+            }
+
+            val finalArt = artBitmap
+            mainHandler.post {
+                if (generation != scanGeneration.get() || isFinishing || isDestroyed || thumb.parent == null) {
+                    return@post
+                }
+                if (entry.displayTitle.isNotEmpty() && cleanTitle.text.toString() != entry.displayTitle) {
+                    cleanTitle.text = entry.displayTitle
+                }
+                if (entry.displayTitle.isNotEmpty()) {
+                    thumb.contentDescription = "Artwork for ${entry.displayTitle}"
+                }
+                if (finalArt != null && !finalArt.isRecycled) {
+                    val isHoverCycling = activePreviewThumb === previewThumb && hoverPreviewCycleRunnable != null
+                    if (activePreviewThumb === previewThumb) {
+                        activeBaseBitmap = finalArt
+                    }
+                    if (!isHoverCycling && thumb.tag != TAG_TMDB_ART) {
+                        thumb.tag = TAG_TMDB_ART
+                        thumb.animate().cancel()
+                        thumb.alpha = 0.25f
+                        thumb.setImageBitmap(finalArt)
+                        thumb.animate().alpha(1f).setDuration(220L).start()
+                    }
+                }
+                if (focusedCardPath == item.path && artAmbient != 0) {
+                    scheduleAmbientColor(artAmbient)
                 }
             }
         }
@@ -1945,14 +2129,15 @@ class MainActivity : Activity() {
             setTextColor(0xFFFAFAFA.toInt())
         })
 
+        val shownTitle = displayTitleFor(item)
         panel.addView(TextView(this).apply {
-            text = "Permanently delete \"${item.cleanTitle}\"?"
+            text = "Permanently delete \"$shownTitle\"?"
             textSize = 15f
             setTextColor(0xFFE4E4E7.toInt())
             setPadding(0, dp(10), 0, 0)
         })
 
-        if (item.cleanTitle != item.name.substringBeforeLast('.', item.name)) {
+        if (shownTitle != item.name.substringBeforeLast('.', item.name)) {
             panel.addView(TextView(this).apply {
                 text = item.name
                 textSize = 12.5f
@@ -2087,6 +2272,9 @@ class MainActivity : Activity() {
             thumbnailCache.remove(key)
             previewCache.remove(key)
             videoMetaCache.remove(key)
+            if (::tmdbStore.isInitialized) {
+                tmdbStore.removeEntriesForFile(it.name, it.sizeBytes)
+            }
         }
         lastFocusedPath = pendingFocusAfterDeletePath
         pendingDeleteItem = null
@@ -2516,7 +2704,7 @@ class MainActivity : Activity() {
         val token = previewToken.incrementAndGet()
         activeBaseThumb = baseThumb
         activePreviewThumb = previewThumb
-        activeBaseBitmap = thumbnailCache.get(key)
+        activeBaseBitmap = preferredBaseBitmap(item, durationMs)
 
         val startTask = Runnable {
             if (token != previewToken.get() || isPaused || isDeleteDialogShowing || isFinishing || isDestroyed) {
@@ -2525,7 +2713,7 @@ class MainActivity : Activity() {
             if (baseThumb.parent == null || durationMs < MIN_PREVIEW_DURATION_MS) {
                 return@Runnable
             }
-            activeBaseBitmap = thumbnailCache.get(key)
+            activeBaseBitmap = preferredBaseBitmap(item, durationMs)
             val cachedFrames = previewCache.get(key)
             if (cachedFrames != null && cachedFrames.isNotEmpty()) {
                 val valid = cachedFrames.filter { !it.isRecycled }
@@ -2544,7 +2732,7 @@ class MainActivity : Activity() {
                 previewCache.put(key, extracted)
                 mainHandler.post {
                     if (token == previewToken.get() && !isPaused && !isDeleteDialogShowing && !isFinishing && !isDestroyed && baseThumb.parent != null) {
-                        val primary = thumbnailCache.get(key)
+                        val primary = preferredBaseBitmap(item, durationMs)
                         activeBaseBitmap = primary
                         startPreviewCycle(token, baseThumb, previewThumb, primary, extracted)
                     }

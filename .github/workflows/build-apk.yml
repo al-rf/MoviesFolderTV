@@ -1,8 +1,10 @@
 name: Build Movies APK
+
 on:
   workflow_dispatch:
   push:
     branches: [ "main" ]
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,8 +16,11 @@ jobs:
         run: |
           curl -L https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
+          echo "/tmp/gradle.zip" > /dev/null
           echo "/tmp/gradle-8.9/bin" >> "$GITHUB_PATH"
       - name: Build debug APK
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: gradle --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
         with:

@@ -1,13 +1,13 @@
-# Movies TV app v2.4
+# Movies TV app v2.6
 
 Simple Android TV movie list for `/sdcard/Movies`.
 
-## v2.4 changes
-- Full-bleed 16:9 Android TV / Leanback launcher banner (`tv_banner_art.png` across `mdpi`–`xxxhdpi` + `drawable/` fallback) set on both `<application>` and `<activity>`, and overwritten `tv_banner.xml` / `ic_launcher_foreground.xml` so pasting over older repo versions never leaves stale icons behind.
-- Custom portrait app icon + warm saffron gold (`#F9BA17`) and crimson (`#D9464A`) accents across the dark UI.
-- Added an `A–Z` / `Recent` sort toggle in the header (saved in `SharedPreferences`).
-- Improved the storage bar with distinct colors (`Gold` for Movies, `Blue` for Other, dark track for Free) and a clear dot legend.
-- Expanded filename parsing for dashes, dots, underscores, and multi-part release tags, and removed redundant Play indicators.
+## v2.6 changes
+- **Live folder watching:** Uses `FileObserver` on `/sdcard/Movies` (plus direct subdirectories) with transfer-stability checks so copied/deleted videos appear or disappear automatically without half-copied files showing up early.
+- **Live "Ends at" time:** Focused movie cards show when playback will finish (respecting the TV's 12h/24h clock setting), updated every minute on the minute.
+- **Ambient thumbnail glow:** Extracts a balanced dominant color from each movie thumbnail (cached in memory) and smoothly crossfades a subtle radial glow behind the list while gently tinting the opaque top bar.
+- **Animated hover previews:** Pausing on a movie card for ~0.9s loads 3 alternate frames on a dedicated background thread and gently crossfades them with subtle zoom, cancelling immediately on scroll.
+- Keeps v2.5 embedded MKV subtitle detection (`MediaExtractor` + Matroska EBML fallback), aligned 3-color storage bar, locked Sort button width, relative dates in `Recent` mode, and trimmed `mdpi`–`xxhdpi` full-bleed 16:9 TCL banner.
 
 ## Build
 Use the existing GitHub Actions workflow, or run `gradle --no-daemon assembleDebug` in this directory.

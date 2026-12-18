@@ -3,6 +3,11 @@ package com.example.moviesfoldertv
 import android.Manifest
 import android.app.Activity
 import android.app.Dialog
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Context
@@ -13,18 +18,22 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.os.StrictMode
 import android.provider.MediaStore
 import android.text.TextUtils
+import android.text.format.DateFormat
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
@@ -39,7 +48,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.RandomAccessFile
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -59,14 +73,16 @@ class MainActivity : Activity() {
         val modifiedMs: Long,
         val durationMs: Long,
         val widthPx: Int,
-        val heightPx: Int,
-        val hasSubtitles: Boolean
+        val heightPx: Int
     )
 
     private data class VideoMeta(
         val durationMs: Long,
         val widthPx: Int,
-        val heightPx: Int
+        val heightPx: Int,
+        val hasSubtitles: Boolean,
+        val subtitlesChecked: Boolean,
+        val ambientColor: Int
     )
 
     private data class StorageSnapshot(
@@ -79,11 +95,16 @@ class MainActivity : Activity() {
         val available: Boolean
     )
 
+    private lateinit var header: LinearLayout
+    private lateinit var contentFrame: FrameLayout
+    private lateinit var ambientGlowBack: View
+    private lateinit var ambientGlowFront: View
     private lateinit var scroll: ScrollView
     private lateinit var list: LinearLayout
     private lateinit var subtitle: TextView
     private lateinit var sortButton: TextView
     private lateinit var refreshButton: TextView
+    private lateinit var storageMoviesDot: View
     private lateinit var storageMoviesText: TextView
     private lateinit var storageOtherText: TextView
     private lateinit var storageFreeText: TextView
@@ -94,7 +115,10 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+    private val previewExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val scanGeneration = AtomicInteger(0)
+    private val previewToken = AtomicInteger(0)
+    private val ambientGeneration = AtomicInteger(0)
     private val focusInterpolator = DecelerateInterpolator()
     private val videoMetaCache = ConcurrentHashMap<String, VideoMeta>()
 
@@ -108,6 +132,7 @@ class MainActivity : Activity() {
     }
 
     private var sortMode: SortMode = SortMode.ALPHABETIC
+    @Volatile
     private var allItems: List<VideoItem> = emptyList()
     private var renderedItems: List<VideoItem> = emptyList()
     private var latestStorage: StorageSnapshot = StorageSnapshot(0L, 0L, 0L, 0L, 0L, 0, false)
@@ -115,7 +140,50 @@ class MainActivity : Activity() {
     private var pendingDeleteItem: VideoItem? = null
     private var pendingFocusAfterDeletePath: String? = null
     private var initialScanStarted = false
+    private val previewCache: LruCache<String, List<Bitmap>> by lazy {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(4096, 12288)
+        object : LruCache<String, List<Bitmap>>(maxKb) {
+            override fun sizeOf(key: String, value: List<Bitmap>): Int {
+                return value.sumOf { (it.allocationByteCount / 1024).coerceAtLeast(1) }.coerceAtLeast(1)
+            }
+        }
+    }
+
+    private val folderObservers = mutableListOf<FileObserver>()
+    private val lastObservedSizes = ConcurrentHashMap<String, Long>()
+    private var watcherDebounceRunnable: Runnable? = null
+    private var watcherRetryCount = 0
+    private var suppressWatcherUntilMs = 0L
+
+    private var ambientDebounceRunnable: Runnable? = null
+    private var currentHeaderColor: Int = BASE_BG_COLOR
+    private var headerColorAnimator: ValueAnimator? = null
+
+    private var focusedCardEndsAtLabel: TextView? = null
+    private var focusedCardDurationMs: Long = 0L
+    private var focusedCardPath: String? = null
+
+    private var hoverPreviewStartRunnable: Runnable? = null
+    private var hoverPreviewCycleRunnable: Runnable? = null
+    private var activePreviewThumb: ImageView? = null
+    private var activeBaseThumb: ImageView? = null
+    private var activeBaseBitmap: Bitmap? = null
+    private var activePreviewAlphaAnim: ObjectAnimator? = null
+    private var activePreviewScaleAnim: ObjectAnimator? = null
+
+    private var isPaused = false
+    private var isDeleteDialogShowing = false
     private var wasPaused = false
+
+    private val endTimeTicker = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || isPaused) return
+            updateFocusedEndTime()
+            val now = System.currentTimeMillis()
+            val delayToNextMinute = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
+            mainHandler.postDelayed(this, delayToNextMinute)
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "movies_tv_prefs"
@@ -125,16 +193,44 @@ class MainActivity : Activity() {
         private const val SCAN_TIMEOUT_MS = 4000L
         private const val LOW_SPACE_BYTES = 500L * 1024L * 1024L
         private const val WARN_SPACE_BYTES = 1024L * 1024L * 1024L
+        private const val BASE_BG_COLOR = 0xFF0B0B0D.toInt()
         private const val ACCENT_GOLD = 0xFFF9BA17.toInt()
         private const val ACCENT_CRIMSON = 0xFFD9464A.toInt()
         private const val COLOR_OTHER_BLUE = 0xFF3B82F6.toInt()
+        private const val HOVER_PREVIEW_DELAY_MS = 900L
+        private const val HOVER_PREVIEW_INTERVAL_MS = 1850L
+        private const val AMBIENT_DEBOUNCE_MS = 90L
+        private const val MIN_PREVIEW_DURATION_MS = 6_000L
         private const val TCL_PACKAGE = "com.tcl.ui_mediaCenter"
         private const val TCL_ACTIVITY = "com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm",
             "m4v", "mpg", "mpeg", "ts", "m2ts", "3gp", "vob", "ogv"
         )
-        private val SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
+        private val SUBTITLE_MIME_EXACT = setOf(
+            "application/x-subrip",
+            "application/x-ssa",
+            "application/x-ass",
+            "application/ttml+xml",
+            "application/x-quicktime-tx3g",
+            "application/pgs",
+            "application/vobsub",
+            "application/dvbsubs",
+            "application/x-mp4-vtt",
+            "application/x-mp4-cea-608"
+        )
+        private const val EBML_ID_HEADER = 0x1A45DFA3L
+        private const val MKV_ID_SEGMENT = 0x18538067L
+        private const val MKV_ID_SEEK_HEAD = 0x114D9B74L
+        private const val MKV_ID_SEEK = 0x4DBBL
+        private const val MKV_ID_SEEK_ID = 0x53ABL
+        private const val MKV_ID_SEEK_POSITION = 0x53ACL
+        private const val MKV_ID_TRACKS = 0x1654AE6BL
+        private const val MKV_ID_TRACK_ENTRY = 0xAEL
+        private const val MKV_ID_TRACK_TYPE = 0x83L
+        private const val MKV_ID_CLUSTER = 0x1F43B675L
+        private const val MKV_TRACK_TYPE_SUBTITLE = 0x11L
+        private const val EBML_UNKNOWN_SIZE = -2L
         private val MULTI_TAG_REGEX = Regex(
             """\b(web[-_. ]?dl|web[-_. ]?rip|blu[-_. ]?ray|bd[-_. ]?rip|br[-_. ]?rip|hd[-_. ]?rip|dvd[-_. ]?rip|dts[-_. ]?hd|ddp?5\.1|ddp?7\.1|aac\s?2\.0|aac\s?5\.1|h\.?264|h\.?265|yts\.mx|yts\.lt|dual[-_. ]?audio|director'?s[-_. ]?cut)\b""",
             RegexOption.IGNORE_CASE
@@ -164,11 +260,21 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        isPaused = true
         wasPaused = true
+        mainHandler.removeCallbacks(endTimeTicker)
+        stopHoverPreview()
+        stopFolderWatchers()
+        ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
     }
 
     override fun onResume() {
         super.onResume()
+        isPaused = false
+        startEndTimeTicker()
+        if (hasReadPermission()) {
+            startFolderWatchers()
+        }
         if (wasPaused) {
             wasPaused = false
             if (initialScanStarted && ::list.isInitialized && hasReadPermission()) {
@@ -179,25 +285,32 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         scanGeneration.incrementAndGet()
+        previewToken.incrementAndGet()
+        ambientGeneration.incrementAndGet()
+        stopFolderWatchers()
+        stopHoverPreview()
+        headerColorAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
         thumbnailExecutor.shutdownNow()
+        previewExecutor.shutdownNow()
         thumbnailCache.evictAll()
+        previewCache.evictAll()
         super.onDestroy()
     }
 
     private fun buildScreen() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF0B0B0D.toInt())
+            setBackgroundColor(BASE_BG_COLOR)
         }
 
-        // Pinned single-horizon top bar
-        val header = LinearLayout(this).apply {
+        // Pinned opaque single-horizon top bar (never shows scrolled content behind it)
+        header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(48), dp(24), dp(48), dp(16))
-            setBackgroundColor(0xFF0B0B0D.toInt())
+            setBackgroundColor(BASE_BG_COLOR)
             clipChildren = false
             clipToPadding = false
         }
@@ -247,45 +360,43 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val moviesDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(ACCENT_GOLD)
-            }
+        storageMoviesDot = View(this).apply {
+            background = dotDrawable(ACCENT_GOLD)
         }
         storageMoviesText = TextView(this).apply {
             text = "Movies —"
-            textSize = 12f
+            textSize = 11.5f
+            maxLines = 1
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFDE68A.toInt())
         }
 
         val otherDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_OTHER_BLUE)
-            }
+            background = dotDrawable(COLOR_OTHER_BLUE)
         }
         storageOtherText = TextView(this).apply {
             text = "Other —"
-            textSize = 12f
+            textSize = 11.5f
+            maxLines = 1
             setTextColor(0xFF93C5FD.toInt())
         }
 
         storageFreeText = TextView(this).apply {
             text = ""
-            textSize = 12f
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFE4E4E7.toInt())
             gravity = Gravity.END
         }
 
-        storageLabelRow.addView(moviesDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
+        storageLabelRow.addView(storageMoviesDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
         storageLabelRow.addView(storageMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
         storageLabelRow.addView(otherDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
-        storageLabelRow.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(12) })
+        storageLabelRow.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
         storageLabelRow.addView(storageFreeText, LinearLayout.LayoutParams(0, -2, 1f))
-        storageWidget.addView(storageLabelRow)
+        storageWidget.addView(storageLabelRow, LinearLayout.LayoutParams(-1, -2))
 
         val segmentedTrack = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -307,14 +418,16 @@ class MainActivity : Activity() {
         segmentedTrack.addView(storageMoviesSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
-        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(dp(290), dp(6)).apply { topMargin = dp(6) })
+        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(6) })
 
-        header.addView(storageWidget, LinearLayout.LayoutParams(-2, -2))
+        header.addView(storageWidget, LinearLayout.LayoutParams(dp(362), -2))
 
         sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY) {
             toggleSortMode()
         }.apply {
             id = View.generateViewId()
+            minWidth = dp(126)
+            maxLines = 1
         }
         header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
 
@@ -341,14 +454,24 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        contentFrame = FrameLayout(this).apply {
+            setBackgroundColor(BASE_BG_COLOR)
+        }
+        ambientGlowBack = View(this).apply { alpha = 1f }
+        ambientGlowFront = View(this).apply { alpha = 0f }
+        contentFrame.addView(ambientGlowBack, FrameLayout.LayoutParams(-1, -1))
+        contentFrame.addView(ambientGlowFront, FrameLayout.LayoutParams(-1, -1))
+
         scroll = ScrollView(this).apply {
             isFillViewport = false
             isVerticalScrollBarEnabled = false
+            setBackgroundColor(Color.TRANSPARENT)
             clipChildren = true
             clipToPadding = true
             addView(list)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        contentFrame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        root.addView(contentFrame, LinearLayout.LayoutParams(-1, 0, 1f))
 
         setContentView(root)
         refreshButton.post { refreshButton.requestFocus() }
@@ -365,9 +488,15 @@ class MainActivity : Activity() {
             .putString(KEY_SORT_MODE, if (sortMode == SortMode.RECENT) "recent" else "az")
             .apply()
         sortButton.text = sortLabel()
+        scroll.scrollTo(0, 0)
         if (allItems.isNotEmpty()) {
             val sorted = sortItems(allItems)
             renderMovies(sorted, latestStorage, scanGeneration.get(), preserveFocus = true, focusHeader = true)
+            scroll.post {
+                if (!isFinishing && !isDestroyed) {
+                    scroll.scrollTo(0, 0)
+                }
+            }
         }
     }
 
@@ -382,6 +511,13 @@ class MainActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun dotDrawable(color: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+    }
 
     private fun rowBackground(focused: Boolean): GradientDrawable {
         return GradientDrawable().apply {
@@ -480,6 +616,11 @@ class MainActivity : Activity() {
                     v.setTextColor(buttonTextColor(focused = focused, role = role))
                 }
                 animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
+                if (focused && role == ButtonRole.PRIMARY) {
+                    stopHoverPreview()
+                    clearFocusedEndTime()
+                    scheduleAmbientColor(0)
+                }
             }
             setOnClickListener { action() }
         }
@@ -512,6 +653,7 @@ class MainActivity : Activity() {
             requestPermissions(needed.toTypedArray(), PERMISSION_REQUEST)
         } else if (!initialScanStarted) {
             initialScanStarted = true
+            startFolderWatchers()
             scanAndRefresh(preserveFocus = false)
         }
     }
@@ -525,6 +667,7 @@ class MainActivity : Activity() {
         if (requestCode == PERMISSION_REQUEST) {
             if (hasReadPermission()) {
                 initialScanStarted = true
+                startFolderWatchers()
                 scanAndRefresh(preserveFocus = false)
             } else {
                 renderPermissionNeededState()
@@ -588,24 +731,238 @@ class MainActivity : Activity() {
         return ext in VIDEO_EXTENSIONS
     }
 
-    private fun hasMatchingSubtitle(videoPath: String): Boolean {
-        val videoFile = File(videoPath)
-        val parent = videoFile.parentFile ?: return false
-        if (!parent.isDirectory || !parent.canRead()) return false
-        val baseName = videoFile.nameWithoutExtension
-        val siblings = parent.listFiles() ?: return false
-        for (sibling in siblings) {
-            if (!sibling.isFile) continue
-            val ext = sibling.extension.lowercase(Locale.US)
-            if (ext !in SUBTITLE_EXTENSIONS) continue
-            val sibBase = sibling.nameWithoutExtension
-            if (sibBase.equals(baseName, ignoreCase = true) ||
-                sibBase.startsWith("$baseName.", ignoreCase = true)
-            ) {
-                return true
+    private fun isSubtitleMime(mime: String): Boolean {
+        return mime.startsWith("text/") ||
+            mime.contains("subtitle") ||
+            mime in SUBTITLE_MIME_EXACT
+    }
+
+    private fun hasEmbeddedSubtitles(videoPath: String): Boolean {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(videoPath)
+            val count = extractor.trackCount
+            for (i in 0 until count) {
+                val mime = try {
+                    extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US)
+                } catch (_: Exception) {
+                    null
+                }
+                if (mime != null && isSubtitleMime(mime)) {
+                    return true
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to Matroska EBML header scan below.
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Exception) {
             }
         }
+
+        val ext = videoPath.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext == "mkv" || ext == "webm") {
+            return hasMkvSubtitleTrack(File(videoPath))
+        }
         return false
+    }
+
+    private fun hasMkvSubtitleTrack(file: File): Boolean {
+        if (!file.exists() || !file.isFile || !file.canRead()) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLen = raf.length()
+                if (fileLen < 12L) return@use false
+
+                // Verify EBML header
+                if (readEbmlId(raf) != EBML_ID_HEADER) return@use false
+                val ebmlSize = readEbmlSize(raf)
+                if (ebmlSize < 0L) return@use false
+                val segPos = raf.filePointer + ebmlSize
+                if (segPos >= fileLen) return@use false
+                raf.seek(segPos)
+
+                // Expect Matroska Segment
+                if (readEbmlId(raf) != MKV_ID_SEGMENT) return@use false
+                val segSize = readEbmlSize(raf)
+                val segDataStart = raf.filePointer
+                val segEnd = if (segSize == EBML_UNKNOWN_SIZE || segSize < 0L) {
+                    fileLen
+                } else {
+                    minOf(fileLen, segDataStart + segSize)
+                }
+
+                var tracksSeekOffset: Long? = null
+                var steps = 0
+                while (raf.filePointer < segEnd && steps++ < 64) {
+                    val elemId = readEbmlId(raf)
+                    if (elemId == -1L) break
+                    val elemSize = readEbmlSize(raf)
+                    if (elemSize == -1L) break
+                    val payloadStart = raf.filePointer
+
+                    if (elemId == MKV_ID_TRACKS) {
+                        val tracksEnd = if (elemSize == EBML_UNKNOWN_SIZE) segEnd else minOf(segEnd, payloadStart + elemSize)
+                        return@use parseMkvTracksForSubtitles(raf, tracksEnd)
+                    } else if (elemId == MKV_ID_SEEK_HEAD && elemSize > 0L) {
+                        val seekHeadEnd = minOf(segEnd, payloadStart + elemSize)
+                        if (tracksSeekOffset == null) {
+                            tracksSeekOffset = findTracksOffsetInSeekHead(raf, seekHeadEnd)
+                        }
+                        raf.seek(seekHeadEnd)
+                    } else if (elemId == MKV_ID_CLUSTER) {
+                        // Past metadata headers; jump via SeekHead if available
+                        break
+                    } else {
+                        if (elemSize == EBML_UNKNOWN_SIZE) break
+                        val next = payloadStart + elemSize
+                        if (next <= payloadStart || next > segEnd) break
+                        raf.seek(next)
+                    }
+                }
+
+                val seekOff = tracksSeekOffset
+                if (seekOff != null && seekOff >= 0L) {
+                    val target = segDataStart + seekOff
+                    if (target in segDataStart until segEnd) {
+                        raf.seek(target)
+                        if (readEbmlId(raf) == MKV_ID_TRACKS) {
+                            val size = readEbmlSize(raf)
+                            if (size != -1L) {
+                                val tracksEnd = if (size == EBML_UNKNOWN_SIZE) segEnd else minOf(segEnd, raf.filePointer + size)
+                                return@use parseMkvTracksForSubtitles(raf, tracksEnd)
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findTracksOffsetInSeekHead(raf: RandomAccessFile, seekHeadEnd: Long): Long? {
+        var entries = 0
+        while (raf.filePointer < seekHeadEnd && entries++ < 32) {
+            val id = readEbmlId(raf)
+            if (id == -1L) return null
+            val size = readEbmlSize(raf)
+            if (size < 0L) return null
+            val start = raf.filePointer
+            val end = minOf(seekHeadEnd, start + size)
+            if (id == MKV_ID_SEEK) {
+                var seekId = -1L
+                var seekPos = -1L
+                var sub = 0
+                while (raf.filePointer < end && sub++ < 8) {
+                    val cid = readEbmlId(raf)
+                    if (cid == -1L) break
+                    val csize = readEbmlSize(raf)
+                    if (csize < 0L) break
+                    val cstart = raf.filePointer
+                    val cend = minOf(end, cstart + csize)
+                    when (cid) {
+                        MKV_ID_SEEK_ID -> seekId = readUnsignedBigEndian(raf, (cend - cstart).toInt())
+                        MKV_ID_SEEK_POSITION -> seekPos = readUnsignedBigEndian(raf, (cend - cstart).toInt())
+                    }
+                    raf.seek(cend)
+                }
+                if (seekId == MKV_ID_TRACKS && seekPos >= 0L) {
+                    return seekPos
+                }
+            }
+            if (end <= start) return null
+            raf.seek(end)
+        }
+        return null
+    }
+
+    private fun parseMkvTracksForSubtitles(raf: RandomAccessFile, tracksEnd: Long): Boolean {
+        var entries = 0
+        while (raf.filePointer < tracksEnd && entries++ < 64) {
+            val id = readEbmlId(raf)
+            if (id == -1L) return false
+            val size = readEbmlSize(raf)
+            if (size < 0L) return false
+            val start = raf.filePointer
+            val end = minOf(tracksEnd, start + size)
+            if (id == MKV_ID_TRACK_ENTRY) {
+                var sub = 0
+                while (raf.filePointer < end && sub++ < 64) {
+                    val cid = readEbmlId(raf)
+                    if (cid == -1L) break
+                    val csize = readEbmlSize(raf)
+                    if (csize == -1L) break
+                    val cstart = raf.filePointer
+                    if (csize == EBML_UNKNOWN_SIZE) break
+                    val cend = minOf(end, cstart + csize)
+                    if (cid == MKV_ID_TRACK_TYPE) {
+                        val trackType = readUnsignedBigEndian(raf, (cend - cstart).toInt())
+                        if (trackType == MKV_TRACK_TYPE_SUBTITLE) {
+                            return true
+                        }
+                    }
+                    if (cend <= cstart) break
+                    raf.seek(cend)
+                }
+            }
+            if (end <= start) return false
+            raf.seek(end)
+        }
+        return false
+    }
+
+    private fun readEbmlId(raf: RandomAccessFile): Long {
+        val first = raf.read()
+        if (first < 0) return -1L
+        var mask = 0x80
+        var length = 1
+        while (length <= 4 && (first and mask) == 0) {
+            mask = mask shr 1
+            length++
+        }
+        if (length > 4) return -1L
+        var value = first.toLong()
+        for (i in 1 until length) {
+            val b = raf.read()
+            if (b < 0) return -1L
+            value = (value shl 8) or b.toLong()
+        }
+        return value
+    }
+
+    private fun readEbmlSize(raf: RandomAccessFile): Long {
+        val first = raf.read()
+        if (first < 0) return -1L
+        var mask = 0x80
+        var length = 1
+        while (length <= 8 && (first and mask) == 0) {
+            mask = mask shr 1
+            length++
+        }
+        if (length > 8) return -1L
+        var value = (first and (mask - 1)).toLong()
+        var allOnes = value == (mask - 1).toLong()
+        for (i in 1 until length) {
+            val b = raf.read()
+            if (b < 0) return -1L
+            value = (value shl 8) or b.toLong()
+            if (b != 0xFF) allOnes = false
+        }
+        return if (allOnes) EBML_UNKNOWN_SIZE else value
+    }
+
+    private fun readUnsignedBigEndian(raf: RandomAccessFile, byteCount: Int): Long {
+        if (byteCount <= 0 || byteCount > 8) return -1L
+        var value = 0L
+        for (i in 0 until byteCount) {
+            val b = raf.read()
+            if (b < 0) return -1L
+            value = (value shl 8) or b.toLong()
+        }
+        return value
     }
 
     private fun guessMimeType(name: String): String {
@@ -840,8 +1197,7 @@ class MainActivity : Activity() {
                         modifiedMs = modifiedMs,
                         durationMs = durationMs,
                         widthPx = widthPx,
-                        heightPx = heightPx,
-                        hasSubtitles = hasMatchingSubtitle(actualPath)
+                        heightPx = heightPx
                     )
                 }
             }
@@ -862,13 +1218,17 @@ class MainActivity : Activity() {
                     modifiedMs = file.lastModified(),
                     durationMs = 0L,
                     widthPx = 0,
-                    heightPx = 0,
-                    hasSubtitles = hasMatchingSubtitle(file.absolutePath)
+                    heightPx = 0
                 )
             }
         }
 
-        return itemsByCanonicalPath.values.toList()
+        val result = itemsByCanonicalPath.values.toList()
+        lastObservedSizes.clear()
+        for (item in result) {
+            lastObservedSizes[item.path] = item.sizeBytes
+        }
+        return result
     }
 
     private fun canonicalKey(path: String): String {
@@ -911,8 +1271,9 @@ class MainActivity : Activity() {
             val isWarnLow = storage.freeBytes < WARN_SPACE_BYTES || storage.usedPercent >= 80
             storageMoviesText.text = "Movies ${formatBytes(storage.movieBytes)}"
             storageOtherText.text = "Other ${formatBytes(storage.otherBytes)}"
+            val moviesAccent = if (isCriticallyLow) ACCENT_CRIMSON else ACCENT_GOLD
             storageFreeText.text = if (isCriticallyLow) {
-                "Low: ${formatBytes(storage.freeBytes)} free / ${formatBytes(storage.totalBytes)}"
+                "Low · ${formatBytes(storage.freeBytes)} free"
             } else {
                 "${formatBytes(storage.freeBytes)} free / ${formatBytes(storage.totalBytes)}"
             }
@@ -923,12 +1284,11 @@ class MainActivity : Activity() {
                     else -> 0xFFE4E4E7.toInt()
                 }
             )
-            storageMoviesSegment.setBackgroundColor(
-                when {
-                    isCriticallyLow -> ACCENT_CRIMSON
-                    else -> ACCENT_GOLD
-                }
+            storageMoviesDot.background = dotDrawable(moviesAccent)
+            storageMoviesText.setTextColor(
+                if (isCriticallyLow) 0xFFFCA5A5.toInt() else 0xFFFDE68A.toInt()
             )
+            storageMoviesSegment.setBackgroundColor(moviesAccent)
             val totalDouble = storage.totalBytes.toDouble()
             val movieW = ((storage.movieBytes.coerceIn(0L, storage.usedBytes) / totalDouble) * 1000.0).toFloat()
             val otherW = ((storage.otherBytes / totalDouble) * 1000.0).toFloat()
@@ -961,6 +1321,8 @@ class MainActivity : Activity() {
         preserveFocus: Boolean,
         focusHeader: Boolean
     ) {
+        stopHoverPreview()
+        clearFocusedEndTime()
         renderedItems = items
         updateStorageUi(storage)
         updateSubtitle(items.size)
@@ -1051,7 +1413,40 @@ class MainActivity : Activity() {
         if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) {
             parts.add(ext)
         }
+        if (sortMode == SortMode.RECENT) {
+            val rel = formatRelativeDate(item.modifiedMs)
+            if (rel.isNotEmpty()) {
+                parts.add(rel)
+            }
+        }
         return parts.joinToString("   ·   ")
+    }
+
+    private fun formatRelativeDate(modifiedMs: Long): String {
+        if (modifiedMs <= 0L) return ""
+        val now = Calendar.getInstance()
+        val then = Calendar.getInstance().apply { timeInMillis = modifiedMs }
+        val startOfNow = Calendar.getInstance().apply {
+            set(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val startOfThen = Calendar.getInstance().apply {
+            set(then.get(Calendar.YEAR), then.get(Calendar.MONTH), then.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val diffDays = TimeUnit.MILLISECONDS.toDays(startOfNow - startOfThen)
+        return when {
+            diffDays <= 0L -> "Today"
+            diffDays == 1L -> "Yesterday"
+            diffDays < 7L -> "${diffDays}d ago"
+            diffDays < 30L -> "${diffDays / 7L}w ago"
+            now.get(Calendar.YEAR) == then.get(Calendar.YEAR) -> {
+                SimpleDateFormat("MMM d", Locale.US).format(Date(modifiedMs))
+            }
+            else -> {
+                SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(modifiedMs))
+            }
+        }
     }
 
     private fun createVideoRow(
@@ -1072,6 +1467,48 @@ class MainActivity : Activity() {
             background = thumbBorderDrawable(focused = false)
         }
 
+        val thumbBox = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(9).toFloat()
+                setColor(0xFF18181C.toInt())
+            }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(9).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
+
+        // Clean dark placeholder until video frame fades in (no play glyph).
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Thumbnail for ${item.name}"
+        }
+        thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
+
+        // Secondary layer for smooth multi-frame hover previews.
+        val previewThumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        thumbBox.addView(previewThumb, FrameLayout.LayoutParams(-1, -1))
+
+        val cachedMeta = videoMetaCache[cacheKey(item)]
+        val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
+        val effectiveW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
+        val effectiveH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
+
+        val endsAtLabel = TextView(this).apply {
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFDE68A.toInt())
+            alpha = 0f
+            maxLines = 1
+        }
+
         val playCard = LinearLayout(this).apply {
             id = View.generateViewId()
             orientation = LinearLayout.HORIZONTAL
@@ -1089,43 +1526,24 @@ class MainActivity : Activity() {
                 if (focused) {
                     lastFocusedPath = item.path
                     ensureVisibleWithMargin(row)
+                    val metaNow = videoMetaCache[cacheKey(item)]
+                    val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
+                    setFocusedEndTime(item.path, endsAtLabel, durNow)
+                    scheduleAmbientColor(metaNow?.ambientColor ?: 0)
+                    scheduleHoverPreview(item, thumb, previewThumb, durNow)
+                } else {
+                    endsAtLabel.animate().cancel()
+                    endsAtLabel.animate().alpha(0f).setDuration(120L).start()
+                    if (focusedCardPath == item.path) {
+                        clearFocusedEndTime()
+                    }
+                    if (activePreviewThumb === previewThumb) {
+                        stopHoverPreview()
+                    }
                 }
             }
             setOnClickListener { openInTclPlayer(item) }
         }
-
-        val thumbBox = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(9).toFloat()
-                setColor(0xFF18181C.toInt())
-            }
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(9).toFloat())
-                }
-            }
-            clipToOutline = true
-        }
-
-        val placeholderText = TextView(this).apply {
-            text = "▶"
-            textSize = 18f
-            setTextColor(0xFF3F3F46.toInt())
-            gravity = Gravity.CENTER
-        }
-        thumbBox.addView(placeholderText, FrameLayout.LayoutParams(-1, -1))
-
-        val thumb = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Thumbnail for ${item.name}"
-        }
-        thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
-
-        val cachedMeta = videoMetaCache[cacheKey(item)]
-        val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
-        val effectiveW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
-        val effectiveH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
 
         val durationLabel = TextView(this).apply {
             textSize = 11f
@@ -1193,21 +1611,21 @@ class MainActivity : Activity() {
         }
         metaRow.addView(metaText, LinearLayout.LayoutParams(-2, -2))
 
-        if (item.hasSubtitles) {
-            val subBadge = TextView(this).apply {
-                text = "SUB"
-                textSize = 10.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(ACCENT_GOLD)
-                setPadding(dp(7), dp(2), dp(7), dp(2))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(4).toFloat()
-                    setColor(0xFF231D10.toInt())
-                }
+        val subBadge = TextView(this).apply {
+            text = "SUB"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ACCENT_GOLD)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setColor(0xFF231D10.toInt())
             }
-            metaRow.addView(subBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
+            visibility = if (cachedMeta?.hasSubtitles == true) View.VISIBLE else View.GONE
         }
+        metaRow.addView(subBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
+        metaRow.addView(endsAtLabel, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(14) })
 
         infoCol.addView(cleanTitle)
         infoCol.addView(rawFilename)
@@ -1234,35 +1652,42 @@ class MainActivity : Activity() {
                 if (focused) {
                     lastFocusedPath = item.path
                     ensureVisibleWithMargin(row)
+                    stopHoverPreview()
+                    clearFocusedEndTime()
+                    scheduleAmbientColor(videoMetaCache[cacheKey(item)]?.ambientColor ?: 0)
                 }
             }
         }
         row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(44)))
 
-        loadThumbnailAndMetaAsync(item, thumb, placeholderText, durationLabel, metaText, generation)
+        loadThumbnailAndMetaAsync(item, thumb, previewThumb, durationLabel, metaText, subBadge, generation)
         return Triple(row, playCard, deleteBtn)
     }
 
-    private fun cacheKey(item: VideoItem): String = "${item.path}:${item.sizeBytes}"
+    private fun cacheKey(item: VideoItem): String = "${item.path}:${item.sizeBytes}:${item.modifiedMs}"
 
     private fun loadThumbnailAndMetaAsync(
         item: VideoItem,
         thumb: ImageView,
-        placeholderText: TextView,
+        previewThumb: ImageView,
         durationLabel: TextView,
         metaText: TextView,
+        subBadge: TextView,
         generation: Int
     ) {
         val key = cacheKey(item)
         val cachedBitmap = thumbnailCache.get(key)
         val cachedMeta = videoMetaCache[key]
+        val subtitlesAlreadyChecked = cachedMeta?.subtitlesChecked == true
+        val ambientAlreadyExtracted = (cachedMeta?.ambientColor ?: 0) != 0
         val hasCompleteMeta = (item.durationMs > 0L || (cachedMeta?.durationMs ?: 0L) > 0L) &&
-            ((item.widthPx > 0 && item.heightPx > 0) || ((cachedMeta?.widthPx ?: 0) > 0 && (cachedMeta?.heightPx ?: 0) > 0))
+            ((item.widthPx > 0 && item.heightPx > 0) || ((cachedMeta?.widthPx ?: 0) > 0 && (cachedMeta?.heightPx ?: 0) > 0)) &&
+            subtitlesAlreadyChecked &&
+            ambientAlreadyExtracted
 
         if (cachedBitmap != null && !cachedBitmap.isRecycled) {
             thumb.setImageBitmap(cachedBitmap)
             thumb.alpha = 1f
-            placeholderText.visibility = View.GONE
             if (hasCompleteMeta) return
         }
 
@@ -1275,6 +1700,11 @@ class MainActivity : Activity() {
             var resolvedDurationMs = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
             var resolvedW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
             var resolvedH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
+            val resolvedHasSubs = if (subtitlesAlreadyChecked) {
+                cachedMeta?.hasSubtitles == true
+            } else {
+                hasEmbeddedSubtitles(item.path)
+            }
 
             if (bitmap == null && item.uri != null) {
                 try {
@@ -1352,13 +1782,26 @@ class MainActivity : Activity() {
             if (finalBitmap != null && !finalBitmap.isRecycled && cachedBitmap == null) {
                 thumbnailCache.put(key, finalBitmap)
             }
-            if (resolvedDurationMs > 0L || resolvedW > 0 || resolvedH > 0) {
-                videoMetaCache[key] = VideoMeta(resolvedDurationMs, resolvedW, resolvedH)
+            val resolvedAmbient = when {
+                (cachedMeta?.ambientColor ?: 0) != 0 -> cachedMeta!!.ambientColor
+                finalBitmap != null && !finalBitmap.isRecycled -> extractAmbientColor(finalBitmap)
+                else -> 0
             }
+
+            videoMetaCache[key] = VideoMeta(
+                durationMs = resolvedDurationMs,
+                widthPx = resolvedW,
+                heightPx = resolvedH,
+                hasSubtitles = resolvedHasSubs,
+                subtitlesChecked = true,
+                ambientColor = resolvedAmbient
+            )
 
             val finalDuration = resolvedDurationMs
             val finalW = resolvedW
             val finalH = resolvedH
+            val finalHasSubs = resolvedHasSubs
+            val finalAmbient = resolvedAmbient
             mainHandler.post {
                 if (generation != scanGeneration.get() || isFinishing || isDestroyed || thumb.parent == null) {
                     return@post
@@ -1367,7 +1810,6 @@ class MainActivity : Activity() {
                     thumb.alpha = 0f
                     thumb.setImageBitmap(finalBitmap)
                     thumb.animate().alpha(1f).setDuration(180L).start()
-                    placeholderText.visibility = View.GONE
                 }
                 if (finalDuration > 0L && durationLabel.visibility != View.VISIBLE) {
                     durationLabel.text = formatDuration(finalDuration)
@@ -1376,6 +1818,23 @@ class MainActivity : Activity() {
                 val updatedMeta = buildTypographicMeta(item, finalW, finalH)
                 if (metaText.text != updatedMeta) {
                     metaText.text = updatedMeta
+                }
+                subBadge.visibility = if (finalHasSubs) View.VISIBLE else View.GONE
+                if (focusedCardPath == item.path) {
+                    val durChanged = finalDuration > 0L && focusedCardDurationMs != finalDuration
+                    if (durChanged) {
+                        focusedCardDurationMs = finalDuration
+                        updateFocusedEndTime()
+                    }
+                    if (finalAmbient != 0) {
+                        scheduleAmbientColor(finalAmbient)
+                    }
+                    if (durChanged && finalDuration >= MIN_PREVIEW_DURATION_MS &&
+                        activePreviewThumb === previewThumb &&
+                        hoverPreviewCycleRunnable == null
+                    ) {
+                        scheduleHoverPreview(item, thumb, previewThumb, finalDuration)
+                    }
                 }
             }
         }
@@ -1556,12 +2015,16 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
             addView(panel, FrameLayout.LayoutParams(dp(480), -2))
         }
+        stopHoverPreview()
+        isDeleteDialogShowing = true
+        dialog.setOnDismissListener { isDeleteDialogShowing = false }
         dialog.setContentView(wrapper)
         dialog.show()
         cancelBtn.post { cancelBtn.requestFocus() }
     }
 
     private fun deleteVideo(item: VideoItem, nextFocusPath: String?) {
+        suppressWatcherUntilMs = System.currentTimeMillis() + 2500L
         pendingDeleteItem = item
         pendingFocusAfterDeletePath = nextFocusPath
 
@@ -1618,9 +2081,11 @@ class MainActivity : Activity() {
     }
 
     private fun onDeleteSucceeded() {
+        suppressWatcherUntilMs = System.currentTimeMillis() + 1800L
         pendingDeleteItem?.let {
             val key = cacheKey(it)
             thumbnailCache.remove(key)
+            previewCache.remove(key)
             videoMetaCache.remove(key)
         }
         lastFocusedPath = pendingFocusAfterDeletePath
@@ -1642,5 +2107,572 @@ class MainActivity : Activity() {
                 pendingFocusAfterDeletePath = null
             }
         }
+    }
+
+    // --- Feature 1: Live Folder Watcher (with transfer-stability debounce) ---
+
+    private fun startFolderWatchers() {
+        stopFolderWatchers()
+        if (!hasReadPermission()) return
+        val rootDir = moviesDirectory()
+        if (!rootDir.exists() || !rootDir.isDirectory || !rootDir.canRead()) return
+
+        val dirsToWatch = mutableListOf(rootDir)
+        rootDir.listFiles()?.forEach { child ->
+            if (dirsToWatch.size < 5 && child.isDirectory && !child.name.startsWith(".") && child.canRead()) {
+                dirsToWatch.add(child)
+            }
+        }
+
+        val mask = FileObserver.CREATE or
+            FileObserver.CLOSE_WRITE or
+            FileObserver.MOVED_TO or
+            FileObserver.MOVED_FROM or
+            FileObserver.DELETE or
+            FileObserver.DELETE_SELF
+
+        for (dir in dirsToWatch) {
+            val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                object : FileObserver(dir, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        onFolderEvent(event, path)
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                object : FileObserver(dir.absolutePath, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        onFolderEvent(event, path)
+                    }
+                }
+            }
+            try {
+                observer.startWatching()
+                folderObservers.add(observer)
+            } catch (_: Exception) {
+                // Ignore unwatcheable directories gracefully.
+            }
+        }
+    }
+
+    private fun stopFolderWatchers() {
+        watcherDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        watcherDebounceRunnable = null
+        watcherRetryCount = 0
+        for (observer in folderObservers) {
+            try {
+                observer.stopWatching()
+            } catch (_: Exception) {
+            }
+        }
+        folderObservers.clear()
+    }
+
+    private fun onFolderEvent(event: Int, relPath: String?) {
+        if (System.currentTimeMillis() < suppressWatcherUntilMs) return
+        val isDirEvent = (event and FileObserver.DELETE_SELF) != 0
+        if (!isDirEvent) {
+            val name = relPath ?: return
+            if (name.startsWith(".") || !isVideoFileName(name)) return
+        }
+        val delay = if ((event and (FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.DELETE or FileObserver.MOVED_FROM)) != 0) {
+            800L
+        } else {
+            1600L
+        }
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed && !isPaused) {
+                scheduleFolderWatcherCheck(delay)
+            }
+        }
+    }
+
+    private fun scheduleFolderWatcherCheck(delayMs: Long) {
+        watcherDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (isFinishing || isDestroyed || isPaused || !hasReadPermission() || pendingDeleteItem != null) {
+                return@Runnable
+            }
+            ioExecutor.execute {
+                val diskFiles = collectVideoFilesOnDisk(moviesDirectory())
+                val currentSizes = HashMap<String, Long>(diskFiles.size)
+                var hasZeroByteNewFile = false
+                for (file in diskFiles) {
+                    val len = file.length().coerceAtLeast(0L)
+                    currentSizes[file.absolutePath] = len
+                    if (len == 0L && !lastObservedSizes.containsKey(file.absolutePath)) {
+                        hasZeroByteNewFile = true
+                    }
+                }
+
+                val sizesStillChanging = currentSizes != lastObservedSizes || hasZeroByteNewFile
+                if (sizesStillChanging && watcherRetryCount < 60) {
+                    lastObservedSizes.clear()
+                    lastObservedSizes.putAll(currentSizes)
+                    watcherRetryCount++
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && !isPaused) {
+                            scheduleFolderWatcherCheck(1800L)
+                        }
+                    }
+                    return@execute
+                }
+
+                watcherRetryCount = 0
+                val currentKnownPaths = allItems.mapTo(HashSet()) { it.path }
+                val newDiskPaths = diskFiles.map { it.absolutePath }.filter { it !in currentKnownPaths }
+                val removedCount = currentKnownPaths.count { it !in currentSizes }
+
+                if (newDiskPaths.isNotEmpty()) {
+                    val completed = AtomicBoolean(false)
+                    val remaining = AtomicInteger(newDiskPaths.size)
+                    val finishScan = {
+                        if (completed.compareAndSet(false, true)) {
+                            mainHandler.post {
+                                if (!isFinishing && !isDestroyed && !isPaused) {
+                                    loadMoviesAsync(preserveFocus = true, forceRebuild = false)
+                                    startFolderWatchers()
+                                }
+                            }
+                        }
+                    }
+                    mainHandler.postDelayed({ finishScan() }, 2500L)
+                    MediaScannerConnection.scanFile(
+                        this@MainActivity,
+                        newDiskPaths.toTypedArray(),
+                        null
+                    ) { _, _ ->
+                        if (remaining.decrementAndGet() <= 0) {
+                            finishScan()
+                        }
+                    }
+                } else if (removedCount > 0 || currentSizes != lastObservedSizes) {
+                    lastObservedSizes.clear()
+                    lastObservedSizes.putAll(currentSizes)
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && !isPaused) {
+                            loadMoviesAsync(preserveFocus = true, forceRebuild = false)
+                            startFolderWatchers()
+                        }
+                    }
+                }
+            }
+        }
+        watcherDebounceRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    // --- Feature 2: Live "Ends at" Clock ---
+
+    private fun startEndTimeTicker() {
+        mainHandler.removeCallbacks(endTimeTicker)
+        mainHandler.post(endTimeTicker)
+    }
+
+    private fun setFocusedEndTime(path: String, label: TextView, durationMs: Long) {
+        focusedCardPath = path
+        focusedCardEndsAtLabel = label
+        focusedCardDurationMs = durationMs
+        label.animate().cancel()
+        if (durationMs > 0L) {
+            label.text = formatEndTime(durationMs)
+            label.animate().alpha(1f).setDuration(160L).start()
+        } else {
+            label.text = ""
+            label.alpha = 0f
+        }
+    }
+
+    private fun clearFocusedEndTime() {
+        focusedCardEndsAtLabel?.let {
+            it.animate().cancel()
+            it.alpha = 0f
+        }
+        focusedCardEndsAtLabel = null
+        focusedCardDurationMs = 0L
+        focusedCardPath = null
+    }
+
+    private fun updateFocusedEndTime() {
+        val label = focusedCardEndsAtLabel ?: return
+        val dur = focusedCardDurationMs
+        if (dur <= 0L) {
+            label.alpha = 0f
+            return
+        }
+        label.text = formatEndTime(dur)
+        if (label.alpha < 1f) {
+            label.animate().alpha(1f).setDuration(140L).start()
+        }
+    }
+
+    private fun formatEndTime(durationMs: Long): String {
+        val endMs = System.currentTimeMillis() + durationMs
+        val pattern = if (DateFormat.is24HourFormat(this)) "HH:mm" else "h:mm a"
+        return "Ends ${SimpleDateFormat(pattern, Locale.US).format(Date(endMs))}"
+    }
+
+    // --- Feature 4: Ambient Thumbnail Glow ---
+
+    private fun extractAmbientColor(bitmap: Bitmap): Int {
+        return try {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w < 4 || h < 4) return 0
+            val cols = 12
+            val rows = 8
+            val hsv = FloatArray(3)
+            val binWeight = FloatArray(12)
+            val binR = FloatArray(12)
+            val binG = FloatArray(12)
+            val binB = FloatArray(12)
+            var totalWeight = 0f
+
+            for (gy in 0 until rows) {
+                val py = ((gy + 0.5f) / rows * h).toInt().coerceIn(0, h - 1)
+                for (gx in 0 until cols) {
+                    val px = ((gx + 0.5f) / cols * w).toInt().coerceIn(0, w - 1)
+                    val pixel = bitmap.getPixel(px, py)
+                    Color.colorToHSV(pixel, hsv)
+                    val s = hsv[1]
+                    val v = hsv[2]
+                    if (v < 0.16f || s < 0.18f || (v > 0.94f && s < 0.12f)) continue
+                    val weight = (s * s) * v
+                    val bin = ((hsv[0] / 30f).toInt()).coerceIn(0, 11)
+                    binWeight[bin] += weight
+                    binR[bin] += Color.red(pixel) * weight
+                    binG[bin] += Color.green(pixel) * weight
+                    binB[bin] += Color.blue(pixel) * weight
+                    totalWeight += weight
+                }
+            }
+
+            if (totalWeight <= 0.01f) {
+                return 0xFF474B57.toInt()
+            }
+            var bestBin = 0
+            for (i in 1 until 12) {
+                if (binWeight[i] > binWeight[bestBin]) bestBin = i
+            }
+            val bw = binWeight[bestBin]
+            val avg = Color.rgb(
+                (binR[bestBin] / bw).toInt().coerceIn(0, 255),
+                (binG[bestBin] / bw).toInt().coerceIn(0, 255),
+                (binB[bestBin] / bw).toInt().coerceIn(0, 255)
+            )
+            Color.colorToHSV(avg, hsv)
+            hsv[1] = hsv[1].coerceIn(0.38f, 0.72f)
+            hsv[2] = hsv[2].coerceIn(0.46f, 0.68f)
+            Color.HSVToColor(hsv)
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun scheduleAmbientColor(color: Int) {
+        ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (!isFinishing && !isDestroyed && !isPaused) {
+                applyAmbientColor(color)
+            }
+        }
+        ambientDebounceRunnable = task
+        mainHandler.postDelayed(task, AMBIENT_DEBOUNCE_MS)
+    }
+
+    private fun applyAmbientColor(color: Int) {
+        if (!::contentFrame.isInitialized || !::header.isInitialized) return
+        val gen = ambientGeneration.incrementAndGet()
+
+        val targetHeader = if (color == 0) BASE_BG_COLOR else blendColors(BASE_BG_COLOR, color, 0.09f)
+        headerColorAnimator?.cancel()
+        headerColorAnimator = ValueAnimator.ofArgb(currentHeaderColor, targetHeader).apply {
+            duration = 380L
+            interpolator = focusInterpolator
+            addUpdateListener { anim ->
+                val valColor = anim.animatedValue as Int
+                currentHeaderColor = valColor
+                header.setBackgroundColor(valColor)
+            }
+            start()
+        }
+
+        ambientGlowFront.animate().cancel()
+        if (color == 0) {
+            ambientGlowFront.background = null
+            ambientGlowFront.alpha = 0f
+            ambientGlowBack.animate().cancel()
+            ambientGlowBack.animate()
+                .alpha(0f)
+                .setDuration(360L)
+                .setInterpolator(focusInterpolator)
+                .setListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gen == ambientGeneration.get()) {
+                            ambientGlowBack.background = null
+                            ambientGlowBack.alpha = 1f
+                        }
+                        ambientGlowBack.animate().setListener(null)
+                    }
+                })
+                .start()
+            return
+        }
+
+        val radiusPx = maxOf(contentFrame.width, contentFrame.height, dp(720)) * 0.72f
+        val glowDrawable = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                withAlpha(color, 0x42),
+                withAlpha(color, 0x18),
+                Color.TRANSPARENT
+            )
+        ).apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            setGradientCenter(0.24f, 0.34f)
+            gradientRadius = radiusPx
+        }
+
+        ambientGlowBack.animate().setListener(null).cancel()
+        ambientGlowBack.alpha = 1f
+        ambientGlowFront.animate().setListener(null).cancel()
+        ambientGlowFront.background = glowDrawable
+        ambientGlowFront.alpha = 0f
+        ambientGlowFront.animate()
+            .alpha(1f)
+            .setDuration(420L)
+            .setInterpolator(focusInterpolator)
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (gen == ambientGeneration.get() && !isFinishing && !isDestroyed) {
+                        ambientGlowFront.background = null
+                        ambientGlowFront.alpha = 0f
+                        ambientGlowBack.background = glowDrawable
+                        ambientGlowBack.alpha = 1f
+                    }
+                    ambientGlowFront.animate().setListener(null)
+                }
+            })
+            .start()
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int {
+        return Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    private fun blendColors(base: Int, tint: Int, ratio: Float): Int {
+        val r = (Color.red(base) + (Color.red(tint) - Color.red(base)) * ratio).toInt().coerceIn(0, 255)
+        val g = (Color.green(base) + (Color.green(tint) - Color.green(base)) * ratio).toInt().coerceIn(0, 255)
+        val b = (Color.blue(base) + (Color.blue(tint) - Color.blue(base)) * ratio).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    // --- Feature 5: Multi-Frame Hover Preview (Crossfade + Subtle Zoom) ---
+
+    private fun stopHoverPreview() {
+        previewToken.incrementAndGet()
+        hoverPreviewStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        hoverPreviewStartRunnable = null
+        hoverPreviewCycleRunnable?.let { mainHandler.removeCallbacks(it) }
+        hoverPreviewCycleRunnable = null
+
+        activePreviewAlphaAnim?.cancel()
+        activePreviewAlphaAnim = null
+        activePreviewScaleAnim?.cancel()
+        activePreviewScaleAnim = null
+
+        val base = activeBaseThumb
+        val preview = activePreviewThumb
+        val restoreBitmap = activeBaseBitmap
+
+        activeBaseThumb = null
+        activePreviewThumb = null
+        activeBaseBitmap = null
+
+        base?.let {
+            it.animate().cancel()
+            if (restoreBitmap != null && !restoreBitmap.isRecycled) {
+                it.setImageBitmap(restoreBitmap)
+            }
+            it.scaleX = 1f
+            it.scaleY = 1f
+        }
+        preview?.let {
+            it.animate().cancel()
+            it.animate().alpha(0f).setDuration(150L).start()
+            it.scaleX = 1f
+            it.scaleY = 1f
+        }
+    }
+
+    private fun scheduleHoverPreview(
+        item: VideoItem,
+        baseThumb: ImageView,
+        previewThumb: ImageView,
+        durationMs: Long
+    ) {
+        stopHoverPreview()
+        val key = cacheKey(item)
+        val token = previewToken.incrementAndGet()
+        activeBaseThumb = baseThumb
+        activePreviewThumb = previewThumb
+        activeBaseBitmap = thumbnailCache.get(key)
+
+        val startTask = Runnable {
+            if (token != previewToken.get() || isPaused || isDeleteDialogShowing || isFinishing || isDestroyed) {
+                return@Runnable
+            }
+            if (baseThumb.parent == null || durationMs < MIN_PREVIEW_DURATION_MS) {
+                return@Runnable
+            }
+            activeBaseBitmap = thumbnailCache.get(key)
+            val cachedFrames = previewCache.get(key)
+            if (cachedFrames != null && cachedFrames.isNotEmpty()) {
+                val valid = cachedFrames.filter { !it.isRecycled }
+                if (valid.isNotEmpty()) {
+                    startPreviewCycle(token, baseThumb, previewThumb, activeBaseBitmap, valid)
+                    return@Runnable
+                }
+            }
+
+            val targetW = dp(376)
+            val targetH = dp(212)
+            previewExecutor.execute {
+                if (token != previewToken.get() || isFinishing || isDestroyed) return@execute
+                val extracted = extractPreviewFrames(item.path, durationMs, targetW, targetH, token)
+                if (extracted.isEmpty() || token != previewToken.get()) return@execute
+                previewCache.put(key, extracted)
+                mainHandler.post {
+                    if (token == previewToken.get() && !isPaused && !isDeleteDialogShowing && !isFinishing && !isDestroyed && baseThumb.parent != null) {
+                        val primary = thumbnailCache.get(key)
+                        activeBaseBitmap = primary
+                        startPreviewCycle(token, baseThumb, previewThumb, primary, extracted)
+                    }
+                }
+            }
+        }
+        hoverPreviewStartRunnable = startTask
+        mainHandler.postDelayed(startTask, HOVER_PREVIEW_DELAY_MS)
+    }
+
+    private fun extractPreviewFrames(
+        path: String,
+        durationMs: Long,
+        targetW: Int,
+        targetH: Int,
+        token: Int
+    ): List<Bitmap> {
+        val frames = mutableListOf<Bitmap>()
+        val fractions = floatArrayOf(0.18f, 0.48f, 0.74f)
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            for (fraction in fractions) {
+                if (token != previewToken.get() || isFinishing || isDestroyed) break
+                val timeMs = (durationMs * fraction).toLong().coerceIn(0L, (durationMs - 500L).coerceAtLeast(0L))
+                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        timeMs * 1_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        targetW,
+                        targetH
+                    )
+                } else {
+                    val raw = retriever.getFrameAtTime(
+                        timeMs * 1_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )
+                    scaleDownIfLarge(raw, targetW, targetH)
+                }
+                if (frame != null && !frame.isRecycled) {
+                    frames.add(frame)
+                }
+            }
+        } catch (_: Exception) {
+            // Gracefully fall back to static thumbnail if preview extraction fails.
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+        return frames
+    }
+
+    private fun startPreviewCycle(
+        token: Int,
+        baseThumb: ImageView,
+        previewThumb: ImageView,
+        primaryBitmap: Bitmap?,
+        previewFrames: List<Bitmap>
+    ) {
+        val sequence = mutableListOf<Bitmap>()
+        sequence.addAll(previewFrames.filter { !it.isRecycled })
+        if (primaryBitmap != null && !primaryBitmap.isRecycled) {
+            sequence.add(primaryBitmap)
+        }
+        if (sequence.size < 2) return
+
+        var stepIndex = 0
+        var showOnPreviewLayer = true
+
+        val cycleTask = object : Runnable {
+            override fun run() {
+                if (token != previewToken.get() || isPaused || isDeleteDialogShowing || isFinishing || isDestroyed || baseThumb.parent == null) {
+                    return
+                }
+                val nextBitmap = sequence[stepIndex % sequence.size]
+                if (!nextBitmap.isRecycled) {
+                    activePreviewAlphaAnim?.cancel()
+                    activePreviewScaleAnim?.cancel()
+                    if (showOnPreviewLayer) {
+                        previewThumb.animate().cancel()
+                        previewThumb.setImageBitmap(nextBitmap)
+                        previewThumb.scaleX = 1.0f
+                        previewThumb.scaleY = 1.0f
+                        previewThumb.alpha = 0f
+                        activePreviewAlphaAnim = ObjectAnimator.ofFloat(previewThumb, View.ALPHA, 0f, 1f).apply {
+                            duration = 420L
+                            interpolator = focusInterpolator
+                            start()
+                        }
+                        activePreviewScaleAnim = ObjectAnimator.ofPropertyValuesHolder(
+                            previewThumb,
+                            PropertyValuesHolder.ofFloat(View.SCALE_X, 1.0f, 1.055f),
+                            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.0f, 1.055f)
+                        ).apply {
+                            duration = HOVER_PREVIEW_INTERVAL_MS
+                            interpolator = focusInterpolator
+                            start()
+                        }
+                    } else {
+                        baseThumb.animate().cancel()
+                        baseThumb.setImageBitmap(nextBitmap)
+                        baseThumb.scaleX = 1.0f
+                        baseThumb.scaleY = 1.0f
+                        previewThumb.animate().cancel()
+                        activePreviewAlphaAnim = ObjectAnimator.ofFloat(previewThumb, View.ALPHA, previewThumb.alpha, 0f).apply {
+                            duration = 420L
+                            interpolator = focusInterpolator
+                            start()
+                        }
+                        activePreviewScaleAnim = ObjectAnimator.ofPropertyValuesHolder(
+                            baseThumb,
+                            PropertyValuesHolder.ofFloat(View.SCALE_X, 1.0f, 1.055f),
+                            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.0f, 1.055f)
+                        ).apply {
+                            duration = HOVER_PREVIEW_INTERVAL_MS
+                            interpolator = focusInterpolator
+                            start()
+                        }
+                    }
+                    showOnPreviewLayer = !showOnPreviewLayer
+                }
+                stepIndex++
+                mainHandler.postDelayed(this, HOVER_PREVIEW_INTERVAL_MS)
+            }
+        }
+        hoverPreviewCycleRunnable = cycleTask
+        mainHandler.post(cycleTask)
     }
 }

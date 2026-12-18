@@ -8,8 +8,12 @@ import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
@@ -78,9 +82,8 @@ class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var subtitle: TextView
     private lateinit var refreshButton: TextView
-    private lateinit var storageMoviesText: TextView
-    private lateinit var storageOtherText: TextView
-    private lateinit var storageDetailText: TextView
+    private lateinit var storagePrimaryText: TextView
+    private lateinit var storageSecondaryText: TextView
     private lateinit var storageMoviesSegment: View
     private lateinit var storageOtherSegment: View
     private lateinit var storageFreeSegment: View
@@ -162,165 +165,140 @@ class MainActivity : Activity() {
     private fun buildScreen() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(48), dp(28), dp(48), dp(20))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xFF0A0E17.toInt(), 0xFF111827.toInt())
-            )
-            clipChildren = false
-            clipToPadding = false
+            setBackgroundColor(0xFF0B0B0D.toInt())
         }
 
-        // Top Header
+        // Single-horizon modern top bar (non-scrolling, stays cleanly pinned)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(48), dp(26), dp(48), dp(18))
+            setBackgroundColor(0xFF0B0B0D.toInt())
             clipChildren = false
             clipToPadding = false
         }
 
-        val brandBadge = FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFF132033.toInt(), 0xFF1B2E4B.toInt())
-            ).apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(11).toFloat()
-                setStroke(dp(1), 0xFF2E4A73.toInt())
+        // Brand mark matching the app icon
+        val brandMark = object : View(this) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9383A.toInt() }
+            private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFAFAFA.toInt() }
+            private val cutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9383A.toInt() }
+            private val outerRect = RectF()
+            private val innerRect = RectF()
+            private val tri = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                outerRect.set(0f, 0f, w, h)
+                canvas.drawRoundRect(outerRect, w * 0.24f, h * 0.24f, bgPaint)
+
+                innerRect.set(w * 0.20f, h * 0.26f, w * 0.80f, h * 0.74f)
+                canvas.drawRoundRect(innerRect, w * 0.09f, h * 0.09f, framePaint)
+
+                tri.reset()
+                tri.moveTo(w * 0.43f, h * 0.38f)
+                tri.lineTo(w * 0.63f, h * 0.50f)
+                tri.lineTo(w * 0.43f, h * 0.62f)
+                tri.close()
+                canvas.drawPath(tri, cutPaint)
             }
         }
-        val brandIcon = TextView(this).apply {
-            text = "▶"
-            textSize = 15f
-            setTextColor(0xFF38BDF8.toInt())
-            gravity = Gravity.CENTER
-        }
-        brandBadge.addView(brandIcon, FrameLayout.LayoutParams(-1, -1))
-        header.addView(brandBadge, LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(14) })
+        header.addView(brandMark, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(14) })
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         val titleText = TextView(this).apply {
             text = "Movies"
-            textSize = 27f
+            textSize = 24f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(0xFFF8FAFC.toInt())
+            setTextColor(0xFFFAFAFA.toInt())
         }
         subtitle = TextView(this).apply {
-            text = "Checking /sdcard/Movies…"
-            textSize = 14f
-            setTextColor(0xFF94A3B8.toInt())
+            text = "Scanning /sdcard/Movies…"
+            textSize = 13f
+            setTextColor(0xFF71717A.toInt())
             setPadding(0, dp(1), 0, 0)
         }
         titleCol.addView(titleText)
         titleCol.addView(subtitle)
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
 
-        refreshButton = makeActionButton("↻  Refresh", destructive = false) {
-            scanAndRefresh(preserveFocus = false)
-        }.apply {
-            id = View.generateViewId()
-        }
-        header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(46)))
-        root.addView(header, LinearLayout.LayoutParams(-1, -2))
-
-        // Segmented TV Storage Card
-        val storagePanel = LinearLayout(this).apply {
+        // Compact inline storage meter in the top bar
+        val storageWidget = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(13))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(0xCC141B26.toInt())
-                setStroke(dp(1), 0xFF232D3F.toInt())
-            }
+            setPadding(0, 0, dp(22), 0)
         }
-
-        val storageTopRow = LinearLayout(this).apply {
+        val storageLabelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-
-        val legendLeft = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val moviesDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xFF38BDF8.toInt())
-            }
-        }
-        storageMoviesText = TextView(this).apply {
-            text = "Movies: —"
-            textSize = 13.5f
+        storagePrimaryText = TextView(this).apply {
+            text = "Storage —"
+            textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFE2E8F0.toInt())
+            setTextColor(0xFFE4E4E7.toInt())
         }
-        val otherDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xFF475569.toInt())
-            }
-        }
-        storageOtherText = TextView(this).apply {
-            text = "Other: —"
-            textSize = 13f
-            setTextColor(0xFF94A3B8.toInt())
-        }
-
-        legendLeft.addView(moviesDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(7) })
-        legendLeft.addView(storageMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(16) })
-        legendLeft.addView(otherDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(7) })
-        legendLeft.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2))
-
-        storageDetailText = TextView(this).apply {
-            text = "Calculating TV storage…"
-            textSize = 13f
-            setTextColor(0xFF94A3B8.toInt())
+        storageSecondaryText = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(0xFF71717A.toInt())
             gravity = Gravity.END
         }
-        storageTopRow.addView(legendLeft, LinearLayout.LayoutParams(0, -2, 1f))
-        storageTopRow.addView(storageDetailText, LinearLayout.LayoutParams(-2, -2))
-        storagePanel.addView(storageTopRow)
+        storageLabelRow.addView(storagePrimaryText, LinearLayout.LayoutParams(0, -2, 1f))
+        storageLabelRow.addView(storageSecondaryText, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
+        storageWidget.addView(storageLabelRow)
 
         val segmentedTrack = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(4).toFloat()
-                setColor(0xFF212A38.toInt())
+                cornerRadius = dp(3).toFloat()
+                setColor(0xFF232329.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(4).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(3).toFloat())
                 }
             }
             clipToOutline = true
         }
-        storageMoviesSegment = View(this).apply { setBackgroundColor(0xFF38BDF8.toInt()) }
-        storageOtherSegment = View(this).apply { setBackgroundColor(0xFF475569.toInt()) }
+        storageMoviesSegment = View(this).apply { setBackgroundColor(0xFFE4E4E7.toInt()) }
+        storageOtherSegment = View(this).apply { setBackgroundColor(0xFF52525B.toInt()) }
         storageFreeSegment = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
-
         segmentedTrack.addView(storageMoviesSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
+        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(dp(220), dp(5)).apply { topMargin = dp(6) })
 
-        storagePanel.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(10) })
-        root.addView(storagePanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14); bottomMargin = dp(10) })
+        header.addView(storageWidget, LinearLayout.LayoutParams(-2, -2))
 
+        refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
+            scanAndRefresh(preserveFocus = false)
+        }.apply {
+            id = View.generateViewId()
+        }
+        header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(42)))
+        root.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        // Crisp hairline divider separating pinned header from scrollable area
+        val divider = View(this).apply { setBackgroundColor(0xFF1C1C22.toInt()) }
+        root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+
+        // Scrollable list container: ScrollView MUST clip children/padding so scrolled rows
+        // never render over or behind the header above it.
         list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(8), dp(4), dp(24))
+            setPadding(dp(44), dp(14), dp(44), dp(28))
             clipChildren = false
             clipToPadding = false
         }
         scroll = ScrollView(this).apply {
             isFillViewport = false
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             addView(list)
         }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -329,37 +307,50 @@ class MainActivity : Activity() {
         refreshButton.post { refreshButton.requestFocus() }
     }
 
+    private enum class ButtonRole { PRIMARY, SECONDARY, DESTRUCTIVE }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun cardBackground(focused: Boolean): GradientDrawable {
+    private fun rowBackground(focused: Boolean): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(14).toFloat()
-            setColor(if (focused) 0xFF1E293B.toInt() else 0xD9141B26.toInt())
-            setStroke(
-                dp(if (focused) 3 else 1),
-                if (focused) 0xFFF8FAFC.toInt() else 0xFF222C3C.toInt()
-            )
+            cornerRadius = dp(12).toFloat()
+            setColor(if (focused) 0xFF1A1A20.toInt() else 0xFF111115.toInt())
+            if (focused) {
+                setStroke(dp(2), 0xFFFAFAFA.toInt())
+            } else {
+                setStroke(dp(1), 0xFF1A1A20.toInt())
+            }
         }
     }
 
-    private fun buttonBackground(focused: Boolean, destructive: Boolean): GradientDrawable {
+    private fun buttonBackground(focused: Boolean, role: ButtonRole): GradientDrawable {
         val fill = when {
-            focused && destructive -> 0xFFDC2626.toInt()
-            focused -> 0xFF2563EB.toInt()
-            destructive -> 0xFF19202B.toInt()
-            else -> 0xFF1B2330.toInt()
+            focused && role == ButtonRole.DESTRUCTIVE -> 0xFFD9383A.toInt()
+            focused -> 0xFFFAFAFA.toInt()
+            role == ButtonRole.DESTRUCTIVE -> 0xFF141418.toInt()
+            else -> 0xFF18181D.toInt()
         }
         val strokeColor = when {
-            focused -> 0xFFF8FAFC.toInt()
-            destructive -> 0xFF2C3444.toInt()
-            else -> 0xFF2F3B4F.toInt()
+            focused && role == ButtonRole.DESTRUCTIVE -> 0xFFFAFAFA.toInt()
+            focused -> 0xFFFAFAFA.toInt()
+            role == ButtonRole.DESTRUCTIVE -> 0xFF23232A.toInt()
+            else -> 0xFF2A2A32.toInt()
         }
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(11).toFloat()
+            cornerRadius = dp(10).toFloat()
             setColor(fill)
-            setStroke(dp(if (focused) 3 else 1), strokeColor)
+            setStroke(dp(if (focused) 2 else 1), strokeColor)
+        }
+    }
+
+    private fun buttonTextColor(focused: Boolean, role: ButtonRole): Int {
+        return when {
+            focused && role == ButtonRole.DESTRUCTIVE -> Color.WHITE
+            focused -> 0xFF0B0B0D.toInt()
+            role == ButtonRole.DESTRUCTIVE -> 0xFF71717A.toInt()
+            else -> 0xFFE4E4E7.toInt()
         }
     }
 
@@ -368,23 +359,7 @@ class MainActivity : Activity() {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(9).toFloat()
             setColor(Color.TRANSPARENT)
-            setStroke(dp(1), if (focused) 0x9938BDF8.toInt() else 0xFF2B3648.toInt())
-        }
-    }
-
-    private fun makeChip(textValue: String, isAccent: Boolean): TextView {
-        return TextView(this).apply {
-            text = textValue
-            textSize = 11f
-            typeface = Typeface.create("sans-serif-medium", if (isAccent) Typeface.BOLD else Typeface.NORMAL)
-            setTextColor(if (isAccent) 0xFF7DD3FC.toInt() else 0xFFCBD5E1.toInt())
-            setPadding(dp(7), dp(2), dp(7), dp(2))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(5).toFloat()
-                setColor(if (isAccent) 0xFF16273B.toInt() else 0xFF1B2433.toInt())
-                setStroke(dp(1), if (isAccent) 0xFF28486B.toInt() else 0xFF2A3548.toInt())
-            }
+            setStroke(dp(1), if (focused) 0x55FFFFFF else 0xFF222228.toInt())
         }
     }
 
@@ -404,7 +379,7 @@ class MainActivity : Activity() {
             val scrollTop = scroll.scrollY
             val scrollHeight = scroll.height
             if (scrollHeight <= 0) return@post
-            val margin = dp(36)
+            val margin = dp(28)
             val rowTop = row.top
             val rowBottom = row.bottom
             if (rowTop - margin < scrollTop) {
@@ -415,24 +390,24 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeActionButton(label: String, destructive: Boolean, action: () -> Unit): TextView {
+    private fun makeActionButton(label: String, role: ButtonRole, action: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            textSize = 14f
+            textSize = 13.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (destructive) 0xFFCBD5E1.toInt() else 0xFFF8FAFC.toInt())
+            setTextColor(buttonTextColor(focused = false, role = role))
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(8), dp(18), dp(8))
-            minWidth = dp(if (destructive) 104 else 128)
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            minWidth = dp(if (role == ButtonRole.DESTRUCTIVE) 92 else 116)
             isFocusable = true
             isFocusableInTouchMode = true
-            background = buttonBackground(focused = false, destructive = destructive)
+            background = buttonBackground(focused = false, role = role)
             setOnFocusChangeListener { v, focused ->
-                v.background = buttonBackground(focused = focused, destructive = destructive)
-                if (destructive && v is TextView) {
-                    v.setTextColor(if (focused) Color.WHITE else 0xFFCBD5E1.toInt())
+                v.background = buttonBackground(focused = focused, role = role)
+                if (v is TextView) {
+                    v.setTextColor(buttonTextColor(focused = focused, role = role))
                 }
-                animateFocus(v, focused, targetScale = 1.045f, focusedElevationDp = 8)
+                animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
             }
             setOnClickListener { action() }
         }
@@ -486,28 +461,27 @@ class MainActivity : Activity() {
     }
 
     private fun renderPermissionNeededState() {
-        subtitle.text = "Storage permission is needed to read /sdcard/Movies"
-        storageMoviesText.text = "Permission required"
-        storageOtherText.text = ""
-        storageDetailText.text = "Press Refresh to grant access"
+        subtitle.text = "Storage permission required"
+        storagePrimaryText.text = "Permission required"
+        storageSecondaryText.text = ""
         list.removeAllViews()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(32), dp(36), dp(32), dp(36))
-            background = cardBackground(focused = false)
+            setPadding(dp(32), dp(42), dp(32), dp(42))
+            background = rowBackground(focused = false)
         }
         card.addView(TextView(this).apply {
             text = "Allow media access to browse /sdcard/Movies"
             textSize = 18f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFF8FAFC.toInt())
+            setTextColor(0xFFFAFAFA.toInt())
             gravity = Gravity.CENTER
         })
         card.addView(TextView(this).apply {
             text = "Select Refresh in the top right and choose Allow when prompted."
             textSize = 14f
-            setTextColor(0xFF94A3B8.toInt())
+            setTextColor(0xFF71717A.toInt())
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, 0)
         })
@@ -827,25 +801,24 @@ class MainActivity : Activity() {
         if (storage.available && storage.totalBytes > 0L) {
             val isCriticallyLow = storage.freeBytes < LOW_SPACE_BYTES || storage.usedPercent >= 90
             val isWarnLow = storage.freeBytes < WARN_SPACE_BYTES || storage.usedPercent >= 80
-            storageMoviesText.text = "Movies: ${formatBytes(storage.movieBytes)}"
-            storageOtherText.text = "Other: ${formatBytes(storage.otherBytes)}"
-            storageDetailText.text = if (isCriticallyLow) {
-                "Low space: ${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}  ·  ${storage.usedPercent}% used"
+            storagePrimaryText.text = if (isCriticallyLow) {
+                "Low space · ${formatBytes(storage.freeBytes)} free"
             } else {
-                "${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}  ·  ${storage.usedPercent}% used"
+                "${formatBytes(storage.freeBytes)} free"
             }
-            storageDetailText.setTextColor(
+            storagePrimaryText.setTextColor(
                 when {
                     isCriticallyLow -> 0xFFFCA5A5.toInt()
                     isWarnLow -> 0xFFFCD34D.toInt()
-                    else -> 0xFF94A3B8.toInt()
+                    else -> 0xFFE4E4E7.toInt()
                 }
             )
+            storageSecondaryText.text = "of ${formatBytes(storage.totalBytes)}"
             storageMoviesSegment.setBackgroundColor(
                 when {
-                    isCriticallyLow -> 0xFFEF4444.toInt()
+                    isCriticallyLow -> 0xFFD9383A.toInt()
                     isWarnLow -> 0xFFF59E0B.toInt()
-                    else -> 0xFF38BDF8.toInt()
+                    else -> 0xFFE4E4E7.toInt()
                 }
             )
             val totalDouble = storage.totalBytes.toDouble()
@@ -856,10 +829,9 @@ class MainActivity : Activity() {
             setSegmentWeight(storageOtherSegment, otherW)
             setSegmentWeight(storageFreeSegment, freeW)
         } else {
-            storageMoviesText.text = "Movies: ${formatBytes(storage.movieBytes)}"
-            storageOtherText.text = ""
-            storageDetailText.text = "TV storage info unavailable"
-            storageDetailText.setTextColor(0xFF94A3B8.toInt())
+            storagePrimaryText.text = "Movies: ${formatBytes(storage.movieBytes)}"
+            storagePrimaryText.setTextColor(0xFFE4E4E7.toInt())
+            storageSecondaryText.text = ""
             setSegmentWeight(storageMoviesSegment, 0f)
             setSegmentWeight(storageOtherSegment, 0f)
             setSegmentWeight(storageFreeSegment, 1f)
@@ -868,9 +840,9 @@ class MainActivity : Activity() {
 
     private fun updateSubtitle(count: Int) {
         subtitle.text = when (count) {
-            0 -> "/sdcard/Movies  ·  No videos found"
-            1 -> "/sdcard/Movies  ·  1 video"
-            else -> "/sdcard/Movies  ·  $count videos"
+            0 -> "/sdcard/Movies  ·  Empty"
+            1 -> "/sdcard/Movies  ·  1 file"
+            else -> "/sdcard/Movies  ·  $count files"
         }
     }
 
@@ -889,20 +861,20 @@ class MainActivity : Activity() {
             val emptyCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(32), dp(40), dp(32), dp(40))
-                background = cardBackground(focused = false)
+                setPadding(dp(32), dp(48), dp(32), dp(48))
+                background = rowBackground(focused = false)
             }
             emptyCard.addView(TextView(this).apply {
                 text = "No videos in /sdcard/Movies"
                 textSize = 18f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(0xFFF8FAFC.toInt())
+                setTextColor(0xFFFAFAFA.toInt())
                 gravity = Gravity.CENTER
             })
             emptyCard.addView(TextView(this).apply {
                 text = "Copy video files into the Movies folder and press Refresh."
                 textSize = 14f
-                setTextColor(0xFF94A3B8.toInt())
+                setTextColor(0xFF71717A.toInt())
                 gravity = Gravity.CENTER
                 setPadding(0, dp(6), 0, 0)
             })
@@ -949,24 +921,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updateMetaChips(
-        chipRow: LinearLayout,
-        item: VideoItem,
-        widthPx: Int,
-        heightPx: Int
-    ) {
-        chipRow.removeAllViews()
-        val ext = item.name.substringAfterLast('.', "").uppercase(Locale.US)
-        if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) {
-            chipRow.addView(makeChip(ext, isAccent = false), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
-        }
+    private fun buildTypographicMeta(item: VideoItem, widthPx: Int, heightPx: Int): String {
+        val parts = mutableListOf(formatBytes(item.sizeBytes))
         val resLabel = formatResolution(widthPx, heightPx)
         if (resLabel != null) {
-            chipRow.addView(makeChip(resLabel, isAccent = false), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+            parts.add(resLabel)
         }
-        if (item.hasSubtitles) {
-            chipRow.addView(makeChip("SUB", isAccent = true), LinearLayout.LayoutParams(-2, -2))
+        val ext = item.name.substringAfterLast('.', "").uppercase(Locale.US)
+        if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) {
+            parts.add(ext)
         }
+        return parts.joinToString("   ·   ")
     }
 
     private fun createVideoRow(
@@ -978,18 +943,23 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(5), 0, dp(5))
             clipChildren = false
             clipToPadding = false
         }
 
-        val playHint = TextView(this).apply {
-            text = "Play ▶"
-            textSize = 13f
+        val playPill = TextView(this).apply {
+            text = "▶  Play"
+            textSize = 12.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFF38BDF8.toInt())
+            setTextColor(0xFFFAFAFA.toInt())
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(8).toFloat()
+                setColor(0xFFD9383A.toInt())
+            }
             alpha = 0f
-            setPadding(dp(12), 0, dp(4), 0)
         }
 
         val thumbBorderView = View(this).apply {
@@ -998,17 +968,16 @@ class MainActivity : Activity() {
 
         val playOverlay = FrameLayout(this).apply {
             alpha = 0f
-            scaleX = 0.88f
-            scaleY = 0.88f
+            scaleX = 0.9f
+            scaleY = 0.9f
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xB8090D14.toInt())
-                setStroke(dp(1), 0xCCF8FAFC.toInt())
+                setColor(0xCC111114.toInt())
             }
             addView(TextView(this@MainActivity).apply {
                 text = "▶"
-                textSize = 14f
-                setTextColor(0xFF7DD3FC.toInt())
+                textSize = 13f
+                setTextColor(0xFFFAFAFA.toInt())
                 gravity = Gravity.CENTER
             }, FrameLayout.LayoutParams(-1, -1))
         }
@@ -1017,21 +986,21 @@ class MainActivity : Activity() {
             id = View.generateViewId()
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(16), dp(10))
+            setPadding(dp(10), dp(10), dp(18), dp(10))
             isFocusable = true
             isFocusableInTouchMode = true
-            background = cardBackground(focused = false)
+            background = rowBackground(focused = false)
             clipChildren = false
             clipToPadding = false
             setOnFocusChangeListener { v, focused ->
-                v.background = cardBackground(focused = focused)
+                v.background = rowBackground(focused = focused)
                 thumbBorderView.background = thumbBorderDrawable(focused = focused)
-                animateFocus(v, focused, targetScale = 1.012f, focusedElevationDp = 10)
-                playHint.animate().alpha(if (focused) 1f else 0f).setDuration(140L).start()
+                animateFocus(v, focused, targetScale = 1.012f, focusedElevationDp = 8)
+                playPill.animate().alpha(if (focused) 1f else 0f).setDuration(140L).start()
                 playOverlay.animate()
                     .alpha(if (focused) 1f else 0f)
-                    .scaleX(if (focused) 1f else 0.88f)
-                    .scaleY(if (focused) 1f else 0.88f)
+                    .scaleX(if (focused) 1f else 0.9f)
+                    .scaleY(if (focused) 1f else 0.9f)
                     .setDuration(140L)
                     .setInterpolator(focusInterpolator)
                     .start()
@@ -1047,7 +1016,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(9).toFloat()
-                setColor(0xFF1A2230.toInt())
+                setColor(0xFF18181C.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -1059,8 +1028,8 @@ class MainActivity : Activity() {
 
         val placeholderText = TextView(this).apply {
             text = "▶"
-            textSize = 20f
-            setTextColor(0xFF475569.toInt())
+            textSize = 18f
+            setTextColor(0xFF3F3F46.toInt())
             gravity = Gravity.CENTER
         }
         thumbBox.addView(placeholderText, FrameLayout.LayoutParams(-1, -1))
@@ -1070,7 +1039,7 @@ class MainActivity : Activity() {
             contentDescription = "Thumbnail for ${item.name}"
         }
         thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
-        thumbBox.addView(playOverlay, FrameLayout.LayoutParams(dp(40), dp(40)).apply { gravity = Gravity.CENTER })
+        thumbBox.addView(playOverlay, FrameLayout.LayoutParams(dp(38), dp(38)).apply { gravity = Gravity.CENTER })
 
         val cachedMeta = videoMetaCache[cacheKey(item)]
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
@@ -1080,12 +1049,12 @@ class MainActivity : Activity() {
         val durationLabel = TextView(this).apply {
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.WHITE)
+            setTextColor(0xFFF4F4F5.toInt())
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(4).toFloat()
-                setColor(0xCC090C10.toInt())
+                setColor(0xCC09090B.toInt())
             }
             if (effectiveDuration > 0L) {
                 text = formatDuration(effectiveDuration)
@@ -1104,7 +1073,7 @@ class MainActivity : Activity() {
 
         playCard.addView(
             thumbBox,
-            LinearLayout.LayoutParams(dp(172), dp(97)).apply { rightMargin = dp(18) }
+            LinearLayout.LayoutParams(dp(188), dp(106)).apply { rightMargin = dp(20) }
         )
 
         val infoCol = LinearLayout(this).apply {
@@ -1114,9 +1083,9 @@ class MainActivity : Activity() {
 
         val cleanTitle = TextView(this).apply {
             text = cleanMovieTitle(item.name)
-            textSize = 18f
+            textSize = 18.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFF8FAFC.toInt())
+            setTextColor(0xFFFAFAFA.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -1124,42 +1093,50 @@ class MainActivity : Activity() {
         val rawFilename = TextView(this).apply {
             text = item.name
             textSize = 12.5f
-            setTextColor(0xFF64748B.toInt())
+            setTextColor(0xFF71717A.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
-            setPadding(0, dp(2), 0, 0)
+            setPadding(0, dp(3), 0, 0)
         }
 
         val metaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(7), 0, 0)
         }
 
-        val sizeText = TextView(this).apply {
-            text = formatBytes(item.sizeBytes)
+        val metaText = TextView(this).apply {
+            text = buildTypographicMeta(item, effectiveW, effectiveH)
             textSize = 13.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFE2E8F0.toInt())
+            setTextColor(0xFFD4D4D8.toInt())
         }
-        metaRow.addView(sizeText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
+        metaRow.addView(metaText, LinearLayout.LayoutParams(-2, -2))
 
-        val chipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        if (item.hasSubtitles) {
+            val subBadge = TextView(this).apply {
+                text = "SUB"
+                textSize = 10.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(0xFFE4E4E7.toInt())
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(4).toFloat()
+                    setColor(0xFF27272A.toInt())
+                }
+            }
+            metaRow.addView(subBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
         }
-        updateMetaChips(chipRow, item, effectiveW, effectiveH)
-        metaRow.addView(chipRow, LinearLayout.LayoutParams(-2, -2))
 
         infoCol.addView(cleanTitle)
         infoCol.addView(rawFilename)
         infoCol.addView(metaRow)
-        playCard.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f))
-        playCard.addView(playHint, LinearLayout.LayoutParams(-2, -2))
+        playCard.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
+        playCard.addView(playPill, LinearLayout.LayoutParams(-2, -2))
 
-        row.addView(playCard, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(14) })
+        row.addView(playCard, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
 
-        val deleteBtn = makeActionButton("Delete", destructive = true) {
+        val deleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
             val nextNeighbor = when {
                 index + 1 < allItems.size -> allItems[index + 1].path
                 index - 1 >= 0 -> allItems[index - 1].path
@@ -1169,20 +1146,20 @@ class MainActivity : Activity() {
         }.apply {
             id = View.generateViewId()
             setOnFocusChangeListener { v, focused ->
-                v.background = buttonBackground(focused = focused, destructive = true)
+                v.background = buttonBackground(focused = focused, role = ButtonRole.DESTRUCTIVE)
                 if (v is TextView) {
-                    v.setTextColor(if (focused) Color.WHITE else 0xFFCBD5E1.toInt())
+                    v.setTextColor(buttonTextColor(focused = focused, role = ButtonRole.DESTRUCTIVE))
                 }
-                animateFocus(v, focused, targetScale = 1.045f, focusedElevationDp = 8)
+                animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
                 if (focused) {
                     lastFocusedPath = item.path
                     ensureVisibleWithMargin(row)
                 }
             }
         }
-        row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(48)))
+        row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(44)))
 
-        loadThumbnailAndMetaAsync(item, thumb, placeholderText, durationLabel, chipRow, generation)
+        loadThumbnailAndMetaAsync(item, thumb, placeholderText, durationLabel, metaText, generation)
         return Triple(row, playCard, deleteBtn)
     }
 
@@ -1193,7 +1170,7 @@ class MainActivity : Activity() {
         thumb: ImageView,
         placeholderText: TextView,
         durationLabel: TextView,
-        chipRow: LinearLayout,
+        metaText: TextView,
         generation: Int
     ) {
         val key = cacheKey(item)
@@ -1209,8 +1186,8 @@ class MainActivity : Activity() {
             if (hasCompleteMeta) return
         }
 
-        val targetW = dp(344)
-        val targetH = dp(194)
+        val targetW = dp(376)
+        val targetH = dp(212)
         thumbnailExecutor.execute {
             if (generation != scanGeneration.get() || isFinishing || isDestroyed) return@execute
 
@@ -1316,7 +1293,10 @@ class MainActivity : Activity() {
                     durationLabel.text = formatDuration(finalDuration)
                     durationLabel.visibility = View.VISIBLE
                 }
-                updateMetaChips(chipRow, item, finalW, finalH)
+                val updatedMeta = buildTypographicMeta(item, finalW, finalH)
+                if (metaText.text != updatedMeta) {
+                    metaText.text = updatedMeta
+                }
             }
         }
     }
@@ -1413,9 +1393,9 @@ class MainActivity : Activity() {
             setPadding(dp(26), dp(24), dp(26), dp(24))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
-                setColor(0xFF151C28.toInt())
-                setStroke(dp(1), 0xFF2B374C.toInt())
+                cornerRadius = dp(14).toFloat()
+                setColor(0xFF141418.toInt())
+                setStroke(dp(1), 0xFF27272E.toInt())
             }
         }
 
@@ -1423,14 +1403,14 @@ class MainActivity : Activity() {
             text = "Delete video?"
             textSize = 20f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(0xFFF8FAFC.toInt())
+            setTextColor(0xFFFAFAFA.toInt())
         })
 
         val cleanTitle = cleanMovieTitle(item.name)
         panel.addView(TextView(this).apply {
             text = "Permanently delete \"$cleanTitle\"?"
             textSize = 15f
-            setTextColor(0xFFE2E8F0.toInt())
+            setTextColor(0xFFE4E4E7.toInt())
             setPadding(0, dp(10), 0, 0)
         })
 
@@ -1438,7 +1418,7 @@ class MainActivity : Activity() {
             panel.addView(TextView(this).apply {
                 text = item.name
                 textSize = 12.5f
-                setTextColor(0xFF64748B.toInt())
+                setTextColor(0xFF71717A.toInt())
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.MIDDLE
                 setPadding(0, dp(4), 0, 0)
@@ -1455,13 +1435,13 @@ class MainActivity : Activity() {
             text = spaceText
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFF7DD3FC.toInt())
+            setTextColor(0xFFF4F4F5.toInt())
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(8).toFloat()
-                setColor(0xFF142538.toInt())
-                setStroke(dp(1), 0xFF25456B.toInt())
+                setColor(0xFF1C1C22.toInt())
+                setStroke(dp(1), 0xFF2E2E36.toInt())
             }
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
@@ -1472,12 +1452,12 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
 
-        val cancelBtn = makeActionButton("Cancel", destructive = false) {
+        val cancelBtn = makeActionButton("Cancel", role = ButtonRole.SECONDARY) {
             dialog.dismiss()
         }.apply {
             id = View.generateViewId()
         }
-        val deleteBtn = makeActionButton("Delete", destructive = true) {
+        val deleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
             dialog.dismiss()
             deleteVideo(item, nextFocusPath)
         }.apply {

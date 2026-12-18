@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.moviesfoldertv"
         minSdk = 23
         targetSdk = 32
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 12
+        versionName = "2.1"
     }
 
     compileOptions {

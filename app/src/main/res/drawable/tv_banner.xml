@@ -1,16 +1,76 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="320dp"
     android:height="180dp"
     android:viewportWidth="320"
     android:viewportHeight="180">
-    <path
-        android:fillColor="#111419"
-        android:pathData="M0,0h320v180h-320z" />
-    <path
-        android:fillColor="#1B222C"
-        android:pathData="M126,56c0,-6.63 5.37,-12 12,-12h44c6.63,0 12,5.37 12,12v68c0,6.63 -5.37,12 -12,12h-44c-6.63,0 -12,-5.37 -12,-12z" />
+    <!-- Gradient banner canvas -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180"
+                android:type="linear">
+                <item android:offset="0" android:color="#0B1220" />
+                <item android:offset="1" android:color="#16253D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle top accent bar -->
     <path
         android:fillColor="#38BDF8"
-        android:pathData="M148,70l32,20l-32,20z" />
+        android:fillAlpha="0.35"
+        android:pathData="M0,0h320v3h-320z" />
+    <!-- Ambient glow behind emblem -->
+    <path
+        android:fillColor="#0EA5E9"
+        android:fillAlpha="0.14"
+        android:pathData="M86,34a56,56 0 1,0 0,112a56,56 0 1,0 0,-112z" />
+    <!-- Cinema card emblem -->
+    <path
+        android:fillColor="#132033"
+        android:strokeColor="#2E4A73"
+        android:strokeWidth="2.5"
+        android:pathData="M48,54h76a12,12 0 0,1 12,12v48a12,12 0 0,1 -12,12h-76a12,12 0 0,1 -12,-12v-48a12,12 0 0,1 12,-12z" />
+    <path
+        android:fillColor="#243B5C"
+        android:pathData="M46,61h7v4h-7zM59,61h7v4h-7zM106,61h7v4h-7zM119,61h7v4h-7zM46,115h7v4h-7zM59,115h7v4h-7zM106,115h7v4h-7zM119,115h7v4h-7z" />
+    <!-- Play icon -->
+    <path android:pathData="M74,73.5c0,-2.4 2.6,-3.8 4.6,-2.6l26.5,16.5c1.9,1.2 1.9,4 0,5.2l-26.5,16.5c-2,1.2 -4.6,-0.2 -4.6,-2.6z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="74"
+                android:startY="70"
+                android:endX="107"
+                android:endY="110"
+                android:type="linear">
+                <item android:offset="0" android:color="#7DD3FC" />
+                <item android:offset="1" android:color="#0EA5E9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Vector wordmark: MOVIES -->
+    <!-- M -->
+    <path android:fillColor="#F8FAFC" android:pathData="M158,104v-28h5l7.5,17l7.5,-17h5v28h-4.5v-19l-6.5,15h-3l-6.5,-15v19z" />
+    <!-- O -->
+    <path android:fillColor="#F8FAFC" android:pathData="M201,75.5c7.2,0 12,5.5 12,14.5s-4.8,14.5 -12,14.5s-12,-5.5 -12,-14.5s4.8,-14.5 12,-14.5zm0,4.5c-4.3,0 -7,3.7 -7,10s2.7,10 7,10s7,-3.7 7,-10s-2.7,-10 -7,-10z" />
+    <!-- V -->
+    <path android:fillColor="#F8FAFC" android:pathData="M217,76h5l5.8,20.5l5.8,-20.5h5l-8.4,28h-4.8z" />
+    <!-- I -->
+    <path android:fillColor="#F8FAFC" android:pathData="M242,76h4.8v28h-4.8z" />
+    <!-- E -->
+    <path android:fillColor="#F8FAFC" android:pathData="M253,76h16v4.5h-11.2v7.2h9.8v4.3h-9.8v7.5h11.5v4.5h-16.3z" />
+    <!-- S -->
+    <path android:fillColor="#F8FAFC" android:pathData="M284.5,83.2c-0.4,-2.2 -2.2,-3.4 -4.8,-3.4c-2.6,0 -4.3,1.2 -4.3,3c0,2 1.7,2.8 5.2,3.7c5,1.2 8.4,3 8.4,8c0,5.6 -4.3,9.8 -10.2,9.8c-6,0 -9.8,-3.3 -10.4,-8.4h4.9c0.5,2.6 2.5,4.1 5.6,4.1c3.1,0 5,-1.5 5,-3.6c0,-2.3 -1.7,-3.1 -5.6,-4.1c-4.8,-1.2 -8,-3 -8,-7.7c0,-5.1 4.1,-8.9 9.5,-8.9c5.4,0 9.1,3.1 9.5,7.5z" />
+    <!-- Subtitle accent bar under wordmark -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.65"
+        android:pathData="M158,113h44v3h-44z" />
+    <path
+        android:fillColor="#475569"
+        android:pathData="M208,113h80v3h-80z" />
 </vector>

@@ -5,15 +5,12 @@ import android.app.Activity
 import android.app.Dialog
 import android.app.RecoverableSecurityException
 import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
@@ -50,12 +47,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
+    private enum class SortMode { ALPHABETIC, RECENT }
+
     private data class VideoItem(
         val uri: Uri?,
         val name: String,
+        val cleanTitle: String,
         val mime: String,
         val path: String,
         val sizeBytes: Long,
+        val modifiedMs: Long,
         val durationMs: Long,
         val widthPx: Int,
         val heightPx: Int,
@@ -81,9 +82,11 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var list: LinearLayout
     private lateinit var subtitle: TextView
+    private lateinit var sortButton: TextView
     private lateinit var refreshButton: TextView
-    private lateinit var storagePrimaryText: TextView
-    private lateinit var storageSecondaryText: TextView
+    private lateinit var storageMoviesText: TextView
+    private lateinit var storageOtherText: TextView
+    private lateinit var storageFreeText: TextView
     private lateinit var storageMoviesSegment: View
     private lateinit var storageOtherSegment: View
     private lateinit var storageFreeSegment: View
@@ -104,6 +107,8 @@ class MainActivity : Activity() {
         }
     }
 
+    private var sortMode: SortMode = SortMode.ALPHABETIC
+    private var allItems: List<VideoItem> = emptyList()
     private var renderedItems: List<VideoItem> = emptyList()
     private var latestStorage: StorageSnapshot = StorageSnapshot(0L, 0L, 0L, 0L, 0L, 0, false)
     private var lastFocusedPath: String? = null
@@ -113,11 +118,16 @@ class MainActivity : Activity() {
     private var wasPaused = false
 
     companion object {
+        private const val PREFS_NAME = "movies_tv_prefs"
+        private const val KEY_SORT_MODE = "sort_mode"
         private const val PERMISSION_REQUEST = 42
         private const val DELETE_REQUEST = 43
         private const val SCAN_TIMEOUT_MS = 4000L
         private const val LOW_SPACE_BYTES = 500L * 1024L * 1024L
         private const val WARN_SPACE_BYTES = 1024L * 1024L * 1024L
+        private const val ACCENT_GOLD = 0xFFF9BA17.toInt()
+        private const val ACCENT_CRIMSON = 0xFFD9464A.toInt()
+        private const val COLOR_OTHER_BLUE = 0xFF3B82F6.toInt()
         private const val TCL_PACKAGE = "com.tcl.ui_mediaCenter"
         private const val TCL_ACTIVITY = "com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
         private val VIDEO_EXTENSIONS = setOf(
@@ -125,8 +135,16 @@ class MainActivity : Activity() {
             "m4v", "mpg", "mpeg", "ts", "m2ts", "3gp", "vob", "ogv"
         )
         private val SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
+        private val MULTI_TAG_REGEX = Regex(
+            """\b(web[-_. ]?dl|web[-_. ]?rip|blu[-_. ]?ray|bd[-_. ]?rip|br[-_. ]?rip|hd[-_. ]?rip|dvd[-_. ]?rip|dts[-_. ]?hd|ddp?5\.1|ddp?7\.1|aac\s?2\.0|aac\s?5\.1|h\.?264|h\.?265|yts\.mx|yts\.lt|dual[-_. ]?audio|director'?s[-_. ]?cut)\b""",
+            RegexOption.IGNORE_CASE
+        )
         private val RELEASE_TAG_REGEX = Regex(
-            """^(2160p|1080p|720p|480p|4k|uhd|fhd|hd|bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|web|hdrip|dvdrip|hdtv|remux|x264|x265|h264|h265|hevc|avc|xvid|divx|10bit|8bit|aac|ac3|eac3|dts|ddp\d*|atmos|truehd|dualaudio|dual|multi|remastered|extended|unrated|directors|proper|repack|yify|yts|rarbg|evo|etrg)$""",
+            """^(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|bluray|bdrip|brrip|webrip|webdl|web|hdrip|dvdrip|hdtv|remux|cam|ts|hdcam|x264|x265|h264|h265|hevc|avc|av1|xvid|divx|10bit|8bit|hdr|hdr10|dv|dovi|aac|ac3|eac3|dts|atmos|truehd|flac|mp3|dual|multi|dubbed|subbed|remastered|extended|unrated|theatrical|proper|repack|internal|yify|yts|rarbg|evo|etrg|sparks|geckos|fgt|psa|tgx|galaxyrg|mx)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TRAILING_GROUP_REGEX = Regex(
+            """-(yify|yts|rarbg|evo|etrg|sparks|geckos|fgt|psa|tgx|galaxyrg|ntb|flux|rovers|deflate|amiable|cakes|ion10|vxt|bone)$""",
             RegexOption.IGNORE_CASE
         )
         private val YEAR_REGEX = Regex("""^(19\d\d|20\d\d)$""")
@@ -134,6 +152,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        sortMode = if (prefs.getString(KEY_SORT_MODE, "az") == "recent") {
+            SortMode.RECENT
+        } else {
+            SortMode.ALPHABETIC
+        }
         buildScreen()
         requestPermissionsOrScan()
     }
@@ -168,43 +192,31 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF0B0B0D.toInt())
         }
 
-        // Single-horizon modern top bar (non-scrolling, stays cleanly pinned)
+        // Pinned single-horizon top bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(48), dp(26), dp(48), dp(18))
+            setPadding(dp(48), dp(24), dp(48), dp(16))
             setBackgroundColor(0xFF0B0B0D.toInt())
             clipChildren = false
             clipToPadding = false
         }
 
-        // Brand mark matching the app icon
-        val brandMark = object : View(this) {
-            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9383A.toInt() }
-            private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFAFAFA.toInt() }
-            private val cutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9383A.toInt() }
-            private val outerRect = RectF()
-            private val innerRect = RectF()
-            private val tri = Path()
-
-            override fun onDraw(canvas: Canvas) {
-                val w = width.toFloat()
-                val h = height.toFloat()
-                outerRect.set(0f, 0f, w, h)
-                canvas.drawRoundRect(outerRect, w * 0.24f, h * 0.24f, bgPaint)
-
-                innerRect.set(w * 0.20f, h * 0.26f, w * 0.80f, h * 0.74f)
-                canvas.drawRoundRect(innerRect, w * 0.09f, h * 0.09f, framePaint)
-
-                tri.reset()
-                tri.moveTo(w * 0.43f, h * 0.38f)
-                tri.lineTo(w * 0.63f, h * 0.50f)
-                tri.lineTo(w * 0.43f, h * 0.62f)
-                tri.close()
-                canvas.drawPath(tri, cutPaint)
+        val iconFrame = FrameLayout(this).apply {
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                }
             }
+            clipToOutline = true
         }
-        header.addView(brandMark, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(14) })
+        val iconView = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Movies app icon"
+        }
+        iconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
+        header.addView(iconFrame, LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(14) })
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -225,7 +237,7 @@ class MainActivity : Activity() {
         titleCol.addView(subtitle)
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
 
-        // Compact inline storage meter in the top bar
+        // Intuitive color-coded inline storage widget
         val storageWidget = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, dp(22), 0)
@@ -234,20 +246,45 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        storagePrimaryText = TextView(this).apply {
-            text = "Storage —"
-            textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFE4E4E7.toInt())
+
+        val moviesDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(ACCENT_GOLD)
+            }
         }
-        storageSecondaryText = TextView(this).apply {
+        storageMoviesText = TextView(this).apply {
+            text = "Movies —"
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFDE68A.toInt())
+        }
+
+        val otherDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_OTHER_BLUE)
+            }
+        }
+        storageOtherText = TextView(this).apply {
+            text = "Other —"
+            textSize = 12f
+            setTextColor(0xFF93C5FD.toInt())
+        }
+
+        storageFreeText = TextView(this).apply {
             text = ""
             textSize = 12f
-            setTextColor(0xFF71717A.toInt())
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFE4E4E7.toInt())
             gravity = Gravity.END
         }
-        storageLabelRow.addView(storagePrimaryText, LinearLayout.LayoutParams(0, -2, 1f))
-        storageLabelRow.addView(storageSecondaryText, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
+
+        storageLabelRow.addView(moviesDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
+        storageLabelRow.addView(storageMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
+        storageLabelRow.addView(otherDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
+        storageLabelRow.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(12) })
+        storageLabelRow.addView(storageFreeText, LinearLayout.LayoutParams(0, -2, 1f))
         storageWidget.addView(storageLabelRow)
 
         val segmentedTrack = LinearLayout(this).apply {
@@ -255,7 +292,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(3).toFloat()
-                setColor(0xFF232329.toInt())
+                setColor(0xFF202026.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -264,15 +301,22 @@ class MainActivity : Activity() {
             }
             clipToOutline = true
         }
-        storageMoviesSegment = View(this).apply { setBackgroundColor(0xFFE4E4E7.toInt()) }
-        storageOtherSegment = View(this).apply { setBackgroundColor(0xFF52525B.toInt()) }
+        storageMoviesSegment = View(this).apply { setBackgroundColor(ACCENT_GOLD) }
+        storageOtherSegment = View(this).apply { setBackgroundColor(COLOR_OTHER_BLUE) }
         storageFreeSegment = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
         segmentedTrack.addView(storageMoviesSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
-        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(dp(220), dp(5)).apply { topMargin = dp(6) })
+        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(dp(290), dp(6)).apply { topMargin = dp(6) })
 
         header.addView(storageWidget, LinearLayout.LayoutParams(-2, -2))
+
+        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY) {
+            toggleSortMode()
+        }.apply {
+            id = View.generateViewId()
+        }
+        header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
 
         refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
             scanAndRefresh(preserveFocus = false)
@@ -280,14 +324,17 @@ class MainActivity : Activity() {
             id = View.generateViewId()
         }
         header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(42)))
+
+        sortButton.nextFocusRightId = refreshButton.id
+        sortButton.nextFocusLeftId = sortButton.id
+        refreshButton.nextFocusLeftId = sortButton.id
+        refreshButton.nextFocusRightId = refreshButton.id
+
         root.addView(header, LinearLayout.LayoutParams(-1, -2))
 
-        // Crisp hairline divider separating pinned header from scrollable area
-        val divider = View(this).apply { setBackgroundColor(0xFF1C1C22.toInt()) }
+        val divider = View(this).apply { setBackgroundColor(0xFF1E1E24.toInt()) }
         root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
 
-        // Scrollable list container: ScrollView MUST clip children/padding so scrolled rows
-        // never render over or behind the header above it.
         list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(44), dp(14), dp(44), dp(28))
@@ -309,15 +356,40 @@ class MainActivity : Activity() {
 
     private enum class ButtonRole { PRIMARY, SECONDARY, DESTRUCTIVE }
 
+    private fun sortLabel(): String = if (sortMode == SortMode.RECENT) "Sort: Recent" else "Sort: A–Z"
+
+    private fun toggleSortMode() {
+        sortMode = if (sortMode == SortMode.ALPHABETIC) SortMode.RECENT else SortMode.ALPHABETIC
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SORT_MODE, if (sortMode == SortMode.RECENT) "recent" else "az")
+            .apply()
+        sortButton.text = sortLabel()
+        if (allItems.isNotEmpty()) {
+            val sorted = sortItems(allItems)
+            renderMovies(sorted, latestStorage, scanGeneration.get(), preserveFocus = true, focusHeader = true)
+        }
+    }
+
+    private fun sortItems(items: List<VideoItem>): List<VideoItem> {
+        return when (sortMode) {
+            SortMode.ALPHABETIC -> items.sortedBy { it.cleanTitle.lowercase(Locale.US) }
+            SortMode.RECENT -> items.sortedWith(
+                compareByDescending<VideoItem> { it.modifiedMs }
+                    .thenBy { it.cleanTitle.lowercase(Locale.US) }
+            )
+        }
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun rowBackground(focused: Boolean): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(12).toFloat()
-            setColor(if (focused) 0xFF1A1A20.toInt() else 0xFF111115.toInt())
+            setColor(if (focused) 0xFF1A1916.toInt() else 0xFF111115.toInt())
             if (focused) {
-                setStroke(dp(2), 0xFFFAFAFA.toInt())
+                setStroke(dp(2), ACCENT_GOLD)
             } else {
                 setStroke(dp(1), 0xFF1A1A20.toInt())
             }
@@ -326,14 +398,14 @@ class MainActivity : Activity() {
 
     private fun buttonBackground(focused: Boolean, role: ButtonRole): GradientDrawable {
         val fill = when {
-            focused && role == ButtonRole.DESTRUCTIVE -> 0xFFD9383A.toInt()
-            focused -> 0xFFFAFAFA.toInt()
+            focused && role == ButtonRole.DESTRUCTIVE -> ACCENT_CRIMSON
+            focused -> ACCENT_GOLD
             role == ButtonRole.DESTRUCTIVE -> 0xFF141418.toInt()
             else -> 0xFF18181D.toInt()
         }
         val strokeColor = when {
             focused && role == ButtonRole.DESTRUCTIVE -> 0xFFFAFAFA.toInt()
-            focused -> 0xFFFAFAFA.toInt()
+            focused -> ACCENT_GOLD
             role == ButtonRole.DESTRUCTIVE -> 0xFF23232A.toInt()
             else -> 0xFF2A2A32.toInt()
         }
@@ -359,7 +431,7 @@ class MainActivity : Activity() {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(9).toFloat()
             setColor(Color.TRANSPARENT)
-            setStroke(dp(1), if (focused) 0x55FFFFFF else 0xFF222228.toInt())
+            setStroke(dp(1), if (focused) 0x99F9BA17.toInt() else 0xFF222228.toInt())
         }
     }
 
@@ -397,8 +469,8 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(buttonTextColor(focused = false, role = role))
             gravity = Gravity.CENTER
-            setPadding(dp(16), dp(7), dp(16), dp(7))
-            minWidth = dp(if (role == ButtonRole.DESTRUCTIVE) 92 else 116)
+            setPadding(dp(15), dp(7), dp(15), dp(7))
+            minWidth = dp(if (role == ButtonRole.DESTRUCTIVE) 88 else 112)
             isFocusable = true
             isFocusableInTouchMode = true
             background = buttonBackground(focused = false, role = role)
@@ -462,8 +534,9 @@ class MainActivity : Activity() {
 
     private fun renderPermissionNeededState() {
         subtitle.text = "Storage permission required"
-        storagePrimaryText.text = "Permission required"
-        storageSecondaryText.text = ""
+        storageMoviesText.text = "Permission required"
+        storageOtherText.text = ""
+        storageFreeText.text = ""
         list.removeAllViews()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -552,24 +625,44 @@ class MainActivity : Activity() {
     }
 
     private fun cleanMovieTitle(filename: String): String {
-        val rawBase = filename.substringBeforeLast('.', filename).trim()
+        var rawBase = filename.substringBeforeLast('.', filename).trim()
         if (rawBase.isEmpty()) return filename
 
-        val spaced = rawBase
+        // Strip trailing release group tags such as "-YIFY" or "-RARBG"
+        rawBase = rawBase.replace(TRAILING_GROUP_REGEX, "")
+
+        // Remove bracketed sections [1080p], [YTS.MX], etc.
+        rawBase = rawBase.replace(Regex("""\[[^\]]*]"""), " ")
+
+        // Strip parenthesized tags unless it's a 4-digit release year
+        rawBase = rawBase.replace(Regex("""\(([^)]*)\)""")) { match ->
+            val inner = match.groupValues[1].trim()
+            if (YEAR_REGEX.matches(inner)) " $inner " else " "
+        }
+
+        // Normalize multi-part release tags (WEB-DL, Blu-Ray, H.265, AAC5.1, etc.)
+        rawBase = rawBase.replace(MULTI_TAG_REGEX, " ")
+
+        // Normalize spaced dashes ("Title - 2014 - 1080p", "Title - Part 2")
+        var normalized = rawBase
+            .replace(Regex("""\s*[-–—]+\s*"""), " ")
             .replace('.', ' ')
             .replace('_', ' ')
-            .replace(Regex("""\[[^\]]*]"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
 
-        val tokens = spaced.split(' ').filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return rawBase
+        // If the filename had no spaces originally and still uses dashes as separators, expand dashes
+        if (!rawBase.contains(' ') && normalized.contains('-')) {
+            normalized = normalized.replace('-', ' ')
+        }
+
+        normalized = normalized.replace(Regex("""\s+"""), " ").trim()
+        val tokens = normalized.split(' ').filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return filename.substringBeforeLast('.', filename)
 
         val kept = mutableListOf<String>()
         var yearFound: String? = null
 
         for ((idx, rawToken) in tokens.withIndex()) {
-            val token = rawToken.trim('(', ')', '-', ' ')
+            val token = rawToken.trim('(', ')', '-', '–', '—', ' ')
             if (token.isEmpty()) continue
 
             if (idx > 0 && YEAR_REGEX.matches(token)) {
@@ -582,7 +675,11 @@ class MainActivity : Activity() {
             kept.add(token)
         }
 
-        val cleanBase = if (kept.isNotEmpty()) kept.joinToString(" ") else rawBase
+        val cleanBase = if (kept.isNotEmpty()) {
+            kept.joinToString(" ").trimEnd(' ', '-', '–', '—', ':')
+        } else {
+            filename.substringBeforeLast('.', filename)
+        }
         return if (yearFound != null) "$cleanBase ($yearFound)" else cleanBase
     }
 
@@ -648,17 +745,19 @@ class MainActivity : Activity() {
     private fun loadMoviesAsync(preserveFocus: Boolean, forceRebuild: Boolean) {
         val generation = scanGeneration.incrementAndGet()
         ioExecutor.execute {
-            val items = queryMovies()
-            val storage = readStorageSnapshot(items)
+            val rawItems = queryMovies()
+            val sortedItems = sortItems(rawItems)
+            val storage = readStorageSnapshot(rawItems)
             mainHandler.post {
                 if (isFinishing || isDestroyed || generation != scanGeneration.get()) return@post
+                allItems = rawItems
                 latestStorage = storage
-                if (!forceRebuild && items == renderedItems && list.childCount > 0) {
+                if (!forceRebuild && sortedItems == renderedItems && list.childCount > 0) {
                     updateStorageUi(storage)
-                    updateSubtitle(items.size)
+                    updateSubtitle(sortedItems.size)
                     return@post
                 }
-                renderMovies(items, storage, generation, preserveFocus)
+                renderMovies(sortedItems, storage, generation, preserveFocus, focusHeader = false)
             }
         }
     }
@@ -675,6 +774,7 @@ class MainActivity : Activity() {
             MediaStore.Video.Media.MIME_TYPE,
             MediaStore.Video.Media.DATA,
             MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.DATE_MODIFIED,
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT
@@ -707,6 +807,7 @@ class MainActivity : Activity() {
                 val mimeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
                 val pathCol = c.getColumnIndex(MediaStore.Video.Media.DATA)
                 val sizeCol = c.getColumnIndex(MediaStore.Video.Media.SIZE)
+                val modCol = c.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
                 val durCol = c.getColumnIndex(MediaStore.Video.Media.DURATION)
                 val widthCol = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
                 val heightCol = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
@@ -722,6 +823,9 @@ class MainActivity : Activity() {
 
                     val sizeFromStore = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
                     val sizeBytes = if (sizeFromStore > 0L) sizeFromStore else file.length().coerceAtLeast(0L)
+                    val modSec = if (modCol >= 0) c.getLong(modCol) else 0L
+                    val fileModMs = if (file.exists()) file.lastModified() else 0L
+                    val modifiedMs = maxOf(modSec * 1000L, fileModMs)
                     val durationMs = if (durCol >= 0) c.getLong(durCol).coerceAtLeast(0L) else 0L
                     val widthPx = if (widthCol >= 0) c.getInt(widthCol).coerceAtLeast(0) else 0
                     val heightPx = if (heightCol >= 0) c.getInt(heightCol).coerceAtLeast(0) else 0
@@ -729,9 +833,11 @@ class MainActivity : Activity() {
                     itemsByCanonicalPath[key] = VideoItem(
                         uri = uri,
                         name = name,
+                        cleanTitle = cleanMovieTitle(name),
                         mime = mime,
                         path = actualPath,
                         sizeBytes = sizeBytes,
+                        modifiedMs = modifiedMs,
                         durationMs = durationMs,
                         widthPx = widthPx,
                         heightPx = heightPx,
@@ -749,9 +855,11 @@ class MainActivity : Activity() {
                 itemsByCanonicalPath[key] = VideoItem(
                     uri = null,
                     name = file.name,
+                    cleanTitle = cleanMovieTitle(file.name),
                     mime = guessMimeType(file.name),
                     path = file.absolutePath,
                     sizeBytes = file.length().coerceAtLeast(0L),
+                    modifiedMs = file.lastModified(),
                     durationMs = 0L,
                     widthPx = 0,
                     heightPx = 0,
@@ -760,7 +868,7 @@ class MainActivity : Activity() {
             }
         }
 
-        return itemsByCanonicalPath.values.sortedBy { it.name.lowercase(Locale.US) }
+        return itemsByCanonicalPath.values.toList()
     }
 
     private fun canonicalKey(path: String): String {
@@ -801,24 +909,24 @@ class MainActivity : Activity() {
         if (storage.available && storage.totalBytes > 0L) {
             val isCriticallyLow = storage.freeBytes < LOW_SPACE_BYTES || storage.usedPercent >= 90
             val isWarnLow = storage.freeBytes < WARN_SPACE_BYTES || storage.usedPercent >= 80
-            storagePrimaryText.text = if (isCriticallyLow) {
-                "Low space · ${formatBytes(storage.freeBytes)} free"
+            storageMoviesText.text = "Movies ${formatBytes(storage.movieBytes)}"
+            storageOtherText.text = "Other ${formatBytes(storage.otherBytes)}"
+            storageFreeText.text = if (isCriticallyLow) {
+                "Low: ${formatBytes(storage.freeBytes)} free / ${formatBytes(storage.totalBytes)}"
             } else {
-                "${formatBytes(storage.freeBytes)} free"
+                "${formatBytes(storage.freeBytes)} free / ${formatBytes(storage.totalBytes)}"
             }
-            storagePrimaryText.setTextColor(
+            storageFreeText.setTextColor(
                 when {
                     isCriticallyLow -> 0xFFFCA5A5.toInt()
                     isWarnLow -> 0xFFFCD34D.toInt()
                     else -> 0xFFE4E4E7.toInt()
                 }
             )
-            storageSecondaryText.text = "of ${formatBytes(storage.totalBytes)}"
             storageMoviesSegment.setBackgroundColor(
                 when {
-                    isCriticallyLow -> 0xFFD9383A.toInt()
-                    isWarnLow -> 0xFFF59E0B.toInt()
-                    else -> 0xFFE4E4E7.toInt()
+                    isCriticallyLow -> ACCENT_CRIMSON
+                    else -> ACCENT_GOLD
                 }
             )
             val totalDouble = storage.totalBytes.toDouble()
@@ -829,9 +937,9 @@ class MainActivity : Activity() {
             setSegmentWeight(storageOtherSegment, otherW)
             setSegmentWeight(storageFreeSegment, freeW)
         } else {
-            storagePrimaryText.text = "Movies: ${formatBytes(storage.movieBytes)}"
-            storagePrimaryText.setTextColor(0xFFE4E4E7.toInt())
-            storageSecondaryText.text = ""
+            storageMoviesText.text = "Movies ${formatBytes(storage.movieBytes)}"
+            storageOtherText.text = ""
+            storageFreeText.text = ""
             setSegmentWeight(storageMoviesSegment, 0f)
             setSegmentWeight(storageOtherSegment, 0f)
             setSegmentWeight(storageFreeSegment, 1f)
@@ -850,7 +958,8 @@ class MainActivity : Activity() {
         items: List<VideoItem>,
         storage: StorageSnapshot,
         generation: Int,
-        preserveFocus: Boolean
+        preserveFocus: Boolean,
+        focusHeader: Boolean
     ) {
         renderedItems = items
         updateStorageUi(storage)
@@ -879,6 +988,7 @@ class MainActivity : Activity() {
                 setPadding(0, dp(6), 0, 0)
             })
             list.addView(emptyCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            sortButton.nextFocusDownId = View.NO_ID
             refreshButton.nextFocusDownId = View.NO_ID
             refreshButton.requestFocus()
             return
@@ -894,6 +1004,7 @@ class MainActivity : Activity() {
             list.addView(rowView, LinearLayout.LayoutParams(-1, -2))
         }
 
+        sortButton.nextFocusDownId = playCards.first().id
         refreshButton.nextFocusDownId = playCards.first().id
 
         for (i in playCards.indices) {
@@ -902,13 +1013,22 @@ class MainActivity : Activity() {
 
             card.nextFocusLeftId = card.id
             card.nextFocusRightId = del.id
-            card.nextFocusUpId = if (i == 0) refreshButton.id else playCards[i - 1].id
+            card.nextFocusUpId = if (i == 0) sortButton.id else playCards[i - 1].id
             card.nextFocusDownId = if (i == playCards.lastIndex) card.id else playCards[i + 1].id
 
             del.nextFocusLeftId = card.id
             del.nextFocusRightId = del.id
             del.nextFocusUpId = if (i == 0) refreshButton.id else deleteButtons[i - 1].id
             del.nextFocusDownId = if (i == deleteButtons.lastIndex) del.id else deleteButtons[i + 1].id
+        }
+
+        if (focusHeader) {
+            sortButton.post {
+                if (!isFinishing && !isDestroyed) {
+                    sortButton.requestFocus()
+                }
+            }
+            return
         }
 
         val targetPath = if (preserveFocus) lastFocusedPath else null
@@ -948,38 +1068,8 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
 
-        val playPill = TextView(this).apply {
-            text = "▶  Play"
-            textSize = 12.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFFAFAFA.toInt())
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(8).toFloat()
-                setColor(0xFFD9383A.toInt())
-            }
-            alpha = 0f
-        }
-
         val thumbBorderView = View(this).apply {
             background = thumbBorderDrawable(focused = false)
-        }
-
-        val playOverlay = FrameLayout(this).apply {
-            alpha = 0f
-            scaleX = 0.9f
-            scaleY = 0.9f
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xCC111114.toInt())
-            }
-            addView(TextView(this@MainActivity).apply {
-                text = "▶"
-                textSize = 13f
-                setTextColor(0xFFFAFAFA.toInt())
-                gravity = Gravity.CENTER
-            }, FrameLayout.LayoutParams(-1, -1))
         }
 
         val playCard = LinearLayout(this).apply {
@@ -996,14 +1086,6 @@ class MainActivity : Activity() {
                 v.background = rowBackground(focused = focused)
                 thumbBorderView.background = thumbBorderDrawable(focused = focused)
                 animateFocus(v, focused, targetScale = 1.012f, focusedElevationDp = 8)
-                playPill.animate().alpha(if (focused) 1f else 0f).setDuration(140L).start()
-                playOverlay.animate()
-                    .alpha(if (focused) 1f else 0f)
-                    .scaleX(if (focused) 1f else 0.9f)
-                    .scaleY(if (focused) 1f else 0.9f)
-                    .setDuration(140L)
-                    .setInterpolator(focusInterpolator)
-                    .start()
                 if (focused) {
                     lastFocusedPath = item.path
                     ensureVisibleWithMargin(row)
@@ -1039,7 +1121,6 @@ class MainActivity : Activity() {
             contentDescription = "Thumbnail for ${item.name}"
         }
         thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
-        thumbBox.addView(playOverlay, FrameLayout.LayoutParams(dp(38), dp(38)).apply { gravity = Gravity.CENTER })
 
         val cachedMeta = videoMetaCache[cacheKey(item)]
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
@@ -1082,7 +1163,7 @@ class MainActivity : Activity() {
         }
 
         val cleanTitle = TextView(this).apply {
-            text = cleanMovieTitle(item.name)
+            text = item.cleanTitle
             textSize = 18.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFAFAFA.toInt())
@@ -1117,12 +1198,12 @@ class MainActivity : Activity() {
                 text = "SUB"
                 textSize = 10.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(0xFFE4E4E7.toInt())
+                setTextColor(ACCENT_GOLD)
                 setPadding(dp(7), dp(2), dp(7), dp(2))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(4).toFloat()
-                    setColor(0xFF27272A.toInt())
+                    setColor(0xFF231D10.toInt())
                 }
             }
             metaRow.addView(subBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
@@ -1131,8 +1212,7 @@ class MainActivity : Activity() {
         infoCol.addView(cleanTitle)
         infoCol.addView(rawFilename)
         infoCol.addView(metaRow)
-        playCard.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
-        playCard.addView(playPill, LinearLayout.LayoutParams(-2, -2))
+        playCard.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f))
 
         row.addView(playCard, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
 
@@ -1406,15 +1486,14 @@ class MainActivity : Activity() {
             setTextColor(0xFFFAFAFA.toInt())
         })
 
-        val cleanTitle = cleanMovieTitle(item.name)
         panel.addView(TextView(this).apply {
-            text = "Permanently delete \"$cleanTitle\"?"
+            text = "Permanently delete \"${item.cleanTitle}\"?"
             textSize = 15f
             setTextColor(0xFFE4E4E7.toInt())
             setPadding(0, dp(10), 0, 0)
         })
 
-        if (cleanTitle != item.name.substringBeforeLast('.', item.name)) {
+        if (item.cleanTitle != item.name.substringBeforeLast('.', item.name)) {
             panel.addView(TextView(this).apply {
                 text = item.name
                 textSize = 12.5f
@@ -1435,13 +1514,13 @@ class MainActivity : Activity() {
             text = spaceText
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFF4F4F5.toInt())
+            setTextColor(0xFFFDE68A.toInt())
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(8).toFloat()
-                setColor(0xFF1C1C22.toInt())
-                setStroke(dp(1), 0xFF2E2E36.toInt())
+                setColor(0xFF231D10.toInt())
+                setStroke(dp(1), 0xFF4A3B19.toInt())
             }
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 

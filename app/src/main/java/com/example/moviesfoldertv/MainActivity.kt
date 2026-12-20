@@ -142,8 +142,6 @@ class MainActivity : Activity() {
         val previewThumb: ImageView,
         val borderView: View,
         val badgeLabel: TextView,
-        val progressBarTrack: FrameLayout,
-        val progressBarFill: View,
         val fallbackFooter: LinearLayout,
         val fallbackTitle: TextView
     )
@@ -174,9 +172,14 @@ class MainActivity : Activity() {
     private lateinit var ambientBackdropBack: ImageView
     private lateinit var ambientBackdropFront: ImageView
     private lateinit var backdropScrim: View
-    private lateinit var shelvesScroll: ScrollView
-    private lateinit var shelvesContainer: LinearLayout
+    private lateinit var categoryTabsRow: LinearLayout
+    private lateinit var shelfHost: FrameLayout
+    private lateinit var storageWidget: LinearLayout
+    private var hideStorageRunnable: Runnable? = null
     private val renderedShelves = mutableListOf<ShelfRef>()
+    private val categoryTabs = mutableMapOf<ShelfCategory, TextView>()
+    private var visibleCategories: List<ShelfCategory> = emptyList()
+    private var activeCategory: ShelfCategory = ShelfCategory.MOVIES
     private val lastSelectedInShelf = mutableMapOf<ShelfCategory, Int>()
     private lateinit var subtitle: TextView
     private lateinit var heroSection: LinearLayout
@@ -344,7 +347,6 @@ class MainActivity : Activity() {
     private var activePlaybackItem: VideoItem? = null
     private var activePlaybackStartedMs: Long = 0L
     private var activePlaybackDurationMs: Long = 0L
-    private var activePlaybackBasePosMs: Long = 0L
     private var activePlaybackTmdbTvId: Int = -1
 
     private val endTimeTicker = object : Runnable {
@@ -361,11 +363,9 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "movies_tv_prefs"
         private const val KEY_LAST_PLAYED_PATH = "last_played_path"
         private const val KEY_LAST_PLAYED_TV_PREFIX = "last_played_tv_"
-        private const val KEY_WATCH_POS_PREFIX = "watch_pos_"
         private const val KEY_AUTO_PLAY_NEXT = "auto_play_next_episode"
-        private const val CONTINUE_MIN_MS = 30_000L
         private const val AUTO_NEXT_MIN_SESSION_MS = 5 * 60_000L
-        private const val WATCHED_RATIO = 0.88f
+        private const val AUTO_NEXT_RATIO = 0.85f
         private const val UP_NEXT_COUNTDOWN_SEC = 8
         private const val PERMISSION_REQUEST = 42
         private const val DELETE_REQUEST = 43
@@ -487,7 +487,7 @@ class MainActivity : Activity() {
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        requestPlayItem(activeItem)
+                        openInTclPlayer(activeItem)
                         return true
                     }
                 }
@@ -507,6 +507,8 @@ class MainActivity : Activity() {
         usbMountRunnable = null
         upNextRunnable?.let { mainHandler.removeCallbacks(it) }
         upNextRunnable = null
+        hideStorageRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideStorageRunnable = null
         ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::ambientBackdropBack.isInitialized) ambientBackdropBack.animate().cancel()
@@ -529,36 +531,26 @@ class MainActivity : Activity() {
         if (wasPaused && launchedPath != null && startedMs > 0L) {
             val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
             val durMs = activePlaybackDurationMs
-            val basePosMs = activePlaybackBasePosMs
             val tvId = activePlaybackTmdbTvId
             activePlaybackPath = null
             activePlaybackItem = null
             activePlaybackStartedMs = 0L
             activePlaybackDurationMs = 0L
-            activePlaybackBasePosMs = 0L
             activePlaybackTmdbTvId = -1
 
-            if (elapsedMs >= CONTINUE_MIN_MS && durMs > 0L) {
-                val totalPosMs = (basePosMs + elapsedMs).coerceAtMost(durMs)
-                if (totalPosMs >= (durMs * WATCHED_RATIO).toLong()) {
-                    setSavedProgress(launchedPath, 0L)
-                    if (tvId > 0 && isAutoPlayNextEnabled() && elapsedMs >= AUTO_NEXT_MIN_SESSION_MS && launchedItem != null) {
-                        val nextEp = findNextEpisodeAfter(launchedItem, tvId)
-                        if (nextEp != null) {
-                            pendingUpNext = launchedItem to nextEp
-                        }
-                    }
-                } else {
-                    setSavedProgress(launchedPath, totalPosMs)
+            if (tvId > 0 && isAutoPlayNextEnabled() && launchedItem != null &&
+                elapsedMs >= AUTO_NEXT_MIN_SESSION_MS && durMs > 0L &&
+                elapsedMs >= (durMs * AUTO_NEXT_RATIO).toLong()
+            ) {
+                val nextEp = findNextEpisodeAfter(launchedItem, tvId)
+                if (nextEp != null) {
+                    pendingUpNext = launchedItem to nextEp
                 }
-            }
-            if (::shelvesContainer.isInitialized) {
-                updateAllCardProgressBars()
             }
         }
         if (wasPaused || forceRebuildForUsb) {
             wasPaused = false
-            if (initialScanStarted && ::shelvesContainer.isInitialized && hasReadPermission()) {
+            if (initialScanStarted && ::shelfHost.isInitialized && hasReadPermission()) {
                 loadMoviesAsync(preserveFocus = true, forceRebuild = forceRebuildForUsb)
             }
         }
@@ -705,10 +697,12 @@ class MainActivity : Activity() {
         titleCol.addView(subtitle)
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
 
-        // Compact 3-color storage widget
-        val storageWidget = LinearLayout(this).apply {
+        // Compact 3-color storage widget (hidden during browsing; revealed when navigating to header)
+        storageWidget = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, dp(20), 0)
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         val storageLabelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -784,7 +778,8 @@ class MainActivity : Activity() {
             textSize = 10f
             letterSpacing = 0.04f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(0xFFA1A1AA.toInt())
+            setTextColor(0xFFD4D4D8.toInt())
+            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
         }
         storageUsbMoviesDot = View(this).apply { background = dotDrawable(ACCENT_GOLD) }
         storageUsbMoviesText = TextView(this).apply {
@@ -793,6 +788,7 @@ class MainActivity : Activity() {
             maxLines = 1
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFDE68A.toInt())
+            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
         }
         val usbOtherDot = View(this).apply { background = dotDrawable(COLOR_OTHER_BLUE) }
         storageUsbOtherText = TextView(this).apply {
@@ -800,6 +796,7 @@ class MainActivity : Activity() {
             textSize = 10.5f
             maxLines = 1
             setTextColor(0xFF93C5FD.toInt())
+            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
         }
         storageUsbFreeText = TextView(this).apply {
             text = ""
@@ -808,6 +805,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFE4E4E7.toInt())
+            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
             gravity = Gravity.END
         }
         usbLabelRow.addView(storageUsbLabelText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(7) })
@@ -847,6 +845,11 @@ class MainActivity : Activity() {
             scanAndRefresh(preserveFocus = false)
         }.apply {
             id = View.generateViewId()
+            val prevFocusListener = onFocusChangeListener
+            setOnFocusChangeListener { v, focused ->
+                prevFocusListener?.onFocusChange(v, focused)
+                setStorageBarVisible(focused)
+            }
         }
         header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(40)))
 
@@ -948,7 +951,7 @@ class MainActivity : Activity() {
         }
         heroPlayBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY) {
             val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
-            requestPlayItem(item)
+            openInTclPlayer(item)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(112)
@@ -1035,23 +1038,26 @@ class MainActivity : Activity() {
 
         foreground.addView(heroHost, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Bottom subdivided shelves: Movies, TV Shows, Other (only non-empty categories are shown)
-        shelvesContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Bottom category tabs (Movies · TV Shows · Other — only non-empty shown) + single active horizontal shelf.
+        // Solves the TV navigation conflict: pressing UP from ANY card in ANY category lands on its tab,
+        // and UP again goes straight to that exact item's Play / Info / Episodes / Delete hero bar.
+        categoryTabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(40), dp(4), dp(40), dp(2))
             clipChildren = true
             clipToPadding = true
-            setPadding(0, dp(2), 0, dp(14))
+            visibility = View.INVISIBLE
         }
-        shelvesScroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFillViewport = false
-            overScrollMode = View.OVER_SCROLL_NEVER
+        foreground.addView(categoryTabsRow, LinearLayout.LayoutParams(-1, dp(36)))
+
+        shelfHost = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = true
             clipToPadding = true
-            addView(shelvesContainer, FrameLayout.LayoutParams(-1, -2))
+            visibility = View.INVISIBLE
         }
-        foreground.addView(shelvesScroll, LinearLayout.LayoutParams(-1, dp(252)))
+        foreground.addView(shelfHost, LinearLayout.LayoutParams(-1, dp(216)))
 
         root.addView(foreground, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -1075,28 +1081,31 @@ class MainActivity : Activity() {
             .getString("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId", null)
     }
 
-    private fun progressPrefKey(path: String): String {
-        val canonical = try { File(path).canonicalPath } catch (_: Exception) { path }
-        val bytes = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(canonical.toByteArray(Charsets.UTF_8))
-        val hex = StringBuilder(16)
-        for (i in 0 until 8) {
-            hex.append(String.format(Locale.US, "%02x", bytes[i]))
+    private fun setStorageBarVisible(visible: Boolean) {
+        if (!::storageWidget.isInitialized) return
+        hideStorageRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideStorageRunnable = null
+        if (visible) {
+            storageWidget.animate().cancel()
+            storageWidget.animate()
+                .alpha(1f)
+                .setDuration(180L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        } else {
+            val task = Runnable {
+                if (!isFinishing && !isDestroyed && ::storageWidget.isInitialized) {
+                    storageWidget.animate().cancel()
+                    storageWidget.animate()
+                        .alpha(0f)
+                        .setDuration(220L)
+                        .setInterpolator(focusInterpolator)
+                        .start()
+                }
+            }
+            hideStorageRunnable = task
+            mainHandler.postDelayed(task, 140L)
         }
-        return "$KEY_WATCH_POS_PREFIX$hex"
-    }
-
-    private fun getSavedProgress(path: String): Long {
-        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(progressPrefKey(path), 0L)
-            .coerceAtLeast(0L)
-    }
-
-    private fun setSavedProgress(path: String, posMs: Long) {
-        val editor = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-        val key = progressPrefKey(path)
-        if (posMs <= 0L) editor.remove(key) else editor.putLong(key, posMs)
-        editor.apply()
     }
 
     private fun isAutoPlayNextEnabled(): Boolean {
@@ -1123,55 +1132,6 @@ class MainActivity : Activity() {
         val idx = episodes.indexOfFirst { it.first.path == current.path }
         if (idx < 0 || idx >= episodes.lastIndex) return null
         return episodes[idx + 1].first
-    }
-
-    private fun updateCardProgressBar(ref: PosterCardRef, durationMs: Long) {
-        val progressPath = if (ref.displayEntry.isGroupedShow) {
-            ref.displayEntry.primaryItem.path
-        } else {
-            ref.item.path
-        }
-        val savedPos = getSavedProgress(progressPath)
-        val fraction = if (durationMs > 0L && savedPos >= CONTINUE_MIN_MS) {
-            (savedPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-        } else 0f
-        if (fraction > 0f && fraction < WATCHED_RATIO) {
-            ref.progressBarTrack.visibility = View.VISIBLE
-            ref.progressBarTrack.post {
-                val trackW = ref.progressBarTrack.width
-                if (trackW > 0) {
-                    val fillW = (trackW * fraction).toInt().coerceIn(dp(6), trackW)
-                    val lp = ref.progressBarFill.layoutParams
-                    lp.width = fillW
-                    ref.progressBarFill.layoutParams = lp
-                }
-            }
-        } else {
-            ref.progressBarTrack.visibility = View.GONE
-        }
-    }
-
-    private fun updateAllCardProgressBars() {
-        for (ref in renderedRows) {
-            val meta = videoMetaCache[cacheKey(ref.item)]
-            val dur = if (ref.item.durationMs > 0L) ref.item.durationMs else meta?.durationMs ?: 0L
-            updateCardProgressBar(ref, dur)
-        }
-    }
-
-    private fun clearLastPlayedIfMatches(path: String, tmdbId: Int) {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val editor = prefs.edit()
-        var changed = false
-        if (prefs.getString(KEY_LAST_PLAYED_PATH, null) == path) {
-            editor.remove(KEY_LAST_PLAYED_PATH)
-            changed = true
-        }
-        if (tmdbId > 0 && prefs.getString("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId", null) == path) {
-            editor.remove("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId")
-            changed = true
-        }
-        if (changed) editor.apply()
     }
 
     private fun lookupTmdbEntry(item: VideoItem, durationMs: Long): TmdbMetadataStore.TmdbEntry? {
@@ -1442,8 +1402,7 @@ class MainActivity : Activity() {
                     hScroll.smoothScrollTo((cardRight + margin - scrollWidth).coerceAtLeast(0), 0)
                 }
             }
-            val targetY = shelf.container.top.coerceAtLeast(0)
-            shelvesScroll.smoothScrollTo(0, targetY)
+            // Single visible shelf — no vertical scrolling required.
         }
     }
 
@@ -1536,11 +1495,14 @@ class MainActivity : Activity() {
         storageMoviesText.text = "Permission required"
         storageOtherText.text = ""
         storageFreeText.text = ""
-        shelvesContainer.removeAllViews()
+        shelfHost.removeAllViews()
+        categoryTabsRow.removeAllViews()
+        categoryTabs.clear()
         renderedShelves.clear()
         renderedRows.clear()
         heroSection.visibility = View.GONE
-        shelvesScroll.visibility = View.INVISIBLE
+        categoryTabsRow.visibility = View.INVISIBLE
+        shelfHost.visibility = View.INVISIBLE
         emptyStateTitle.text = "Allow media access to browse /sdcard/Movies"
         emptyStateSubtitle.text = "Select Refresh in the top right and choose Allow when prompted."
         emptyStateView.visibility = View.VISIBLE
@@ -2776,13 +2738,16 @@ class MainActivity : Activity() {
         renderedDisplayEntries = displayEntries
         updateStorageUi(storage)
         updateSubtitle(items.size)
-        shelvesContainer.removeAllViews()
+        shelfHost.removeAllViews()
+        categoryTabsRow.removeAllViews()
+        categoryTabs.clear()
         renderedShelves.clear()
         renderedRows.clear()
 
         if (displayEntries.isEmpty()) {
             selectedIndex = 0
             focusedRowPath = null
+            visibleCategories = emptyList()
             heroSection.visibility = View.GONE
             emptyStateTitle.text = if (storage.usbAvailable) "No videos found" else "No videos in /sdcard/Movies"
             emptyStateSubtitle.text = if (storage.usbAvailable) {
@@ -2791,7 +2756,8 @@ class MainActivity : Activity() {
                 "Copy video files into the Movies folder and press Refresh."
             }
             emptyStateView.visibility = View.VISIBLE
-            shelvesScroll.visibility = View.INVISIBLE
+            categoryTabsRow.visibility = View.INVISIBLE
+            shelfHost.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
             scheduleBackdropFor(null, 0L)
             refreshButton.nextFocusDownId = View.NO_ID
@@ -2801,7 +2767,8 @@ class MainActivity : Activity() {
 
         heroSection.visibility = View.VISIBLE
         emptyStateView.visibility = View.GONE
-        shelvesScroll.visibility = View.VISIBLE
+        categoryTabsRow.visibility = View.VISIBLE
+        shelfHost.visibility = View.VISIBLE
 
         val retryTmdb = forceTmdbRetry
         forceTmdbRetry = false
@@ -2809,55 +2776,70 @@ class MainActivity : Activity() {
         val groupedByCategory = displayEntries.groupBy { it.category }
         val nonEmptyCategories = listOf(ShelfCategory.MOVIES, ShelfCategory.TV, ShelfCategory.OTHER)
             .filter { !groupedByCategory[it].isNullOrEmpty() }
+        visibleCategories = nonEmptyCategories
+
+        // Preserve previously focused item's category when possible
+        val targetKey = if (preserveFocus) lastFocusedPath else null
+        val initialMatch = if (targetKey != null) {
+            displayEntries.firstOrNull { de ->
+                de.groupKey == targetKey || de.items.any { it.path == targetKey }
+            }
+        } else null
+        activeCategory = when {
+            initialMatch != null && initialMatch.category in nonEmptyCategories -> initialMatch.category
+            activeCategory in nonEmptyCategories -> activeCategory
+            else -> nonEmptyCategories.first()
+        }
+
+        // Build clean underline text tabs (only non-empty categories shown)
+        nonEmptyCategories.forEachIndexed { idx, category ->
+            val entriesInShelf = groupedByCategory[category].orEmpty()
+            val fileCountInShelf = entriesInShelf.sumOf { it.items.size }
+            val countText = if (category == ShelfCategory.TV && fileCountInShelf != entriesInShelf.size) {
+                "${entriesInShelf.size} · ${fileCountInShelf} eps"
+            } else {
+                "${entriesInShelf.size}"
+            }
+            val tabView = TextView(this).apply {
+                id = View.generateViewId()
+                text = "${category.title}  $countText"
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(4), dp(2), dp(6))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
+                setOnFocusChangeListener { _, focused ->
+                    if (focused && activeCategory != category) {
+                        switchActiveCategory(category, focusCards = false)
+                    } else {
+                        updateCategoryTabStyles()
+                    }
+                }
+                setOnClickListener {
+                    switchActiveCategory(category, focusCards = true)
+                }
+            }
+            categoryTabs[category] = tabView
+            categoryTabsRow.addView(tabView, LinearLayout.LayoutParams(-2, -1).apply {
+                if (idx < nonEmptyCategories.lastIndex) rightMargin = dp(26)
+            })
+        }
 
         var globalIndex = 0
-        nonEmptyCategories.forEachIndexed { shelfIdx, category ->
+        nonEmptyCategories.forEach { category ->
             val entriesInShelf = groupedByCategory[category].orEmpty()
-            val prevCat = nonEmptyCategories.getOrNull(shelfIdx - 1)
-            val nextCat = nonEmptyCategories.getOrNull(shelfIdx + 1)
-
             val shelfBlock = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 clipChildren = true
                 clipToPadding = true
-                setPadding(0, if (shelfIdx == 0) dp(4) else dp(8), 0, dp(4))
+                visibility = if (category == activeCategory) View.VISIBLE else View.GONE
             }
-
-            val headerRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(40), dp(2), dp(40), dp(4))
-            }
-            val fileCountInShelf = entriesInShelf.sumOf { it.items.size }
-            val labelText = TextView(this).apply {
-                text = if (category == ShelfCategory.TV && fileCountInShelf != entriesInShelf.size) {
-                    "${category.title}   ·   ${entriesInShelf.size} shows ($fileCountInShelf eps)"
-                } else {
-                    "${category.title}   ·   ${entriesInShelf.size}"
-                }
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(0xFFA1A1AA.toInt())
-                setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
-            }
-            val hintParts = mutableListOf<String>()
-            if (prevCat != null) hintParts.add("↑ ${prevCat.title}")
-            if (nextCat != null) hintParts.add("↓ ${nextCat.title}")
-            val hintText = TextView(this).apply {
-                text = hintParts.joinToString("   ")
-                textSize = 11f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(0x88E4E4E7.toInt())
-                setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
-            }
-            headerRow.addView(labelText, LinearLayout.LayoutParams(0, -2, 1f))
-            headerRow.addView(hintText, LinearLayout.LayoutParams(-2, -2))
-            shelfBlock.addView(headerRow, LinearLayout.LayoutParams(-1, dp(26)))
-
             val rowList = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(40), dp(14), dp(40), dp(14))
+                setPadding(dp(40), dp(16), dp(40), dp(16))
                 clipChildren = false
                 clipToPadding = false
             }
@@ -2869,13 +2851,14 @@ class MainActivity : Activity() {
                 clipToPadding = true
                 addView(rowList)
             }
-            shelfBlock.addView(rowScroll, LinearLayout.LayoutParams(-1, dp(212)))
+            shelfBlock.addView(rowScroll, LinearLayout.LayoutParams(-1, dp(216)))
 
+            val tabLabel = categoryTabs[category]!!
             val shelfRef = ShelfRef(
                 category = category,
                 container = shelfBlock,
-                headerLabel = labelText,
-                hintLabel = hintText,
+                headerLabel = tabLabel,
+                hintLabel = tabLabel,
                 rowScroll = rowScroll,
                 rowList = rowList
             )
@@ -2895,16 +2878,21 @@ class MainActivity : Activity() {
             }
 
             renderedShelves.add(shelfRef)
-            shelvesContainer.addView(shelfBlock, LinearLayout.LayoutParams(-1, -2))
+            shelfHost.addView(shelfBlock, FrameLayout.LayoutParams(-1, -1))
         }
 
-        val targetKey = if (preserveFocus) lastFocusedPath else null
         val matchIndex = if (targetKey != null) {
-            displayEntries.indexOfFirst { de ->
-                de.groupKey == targetKey || de.items.any { it.path == targetKey }
+            renderedRows.indexOfFirst { r ->
+                r.displayEntry.groupKey == targetKey || r.displayEntry.items.any { it.path == targetKey }
             }
         } else -1
-        selectedIndex = if (matchIndex >= 0) matchIndex else 0
+        val activeShelfStartIdx = renderedShelves.firstOrNull { it.category == activeCategory }
+            ?.cardRefs?.firstOrNull()?.let { firstRef -> renderedRows.indexOf(firstRef) } ?: 0
+        selectedIndex = when {
+            matchIndex >= 0 -> matchIndex
+            else -> activeShelfStartIdx.coerceIn(0, renderedRows.lastIndex)
+        }
+        updateCategoryTabStyles()
         selectItem(selectedIndex, forceBackdrop = true)
         rebuildRowFocusChain()
 
@@ -2969,10 +2957,13 @@ class MainActivity : Activity() {
             val localIdx = activeShelf.cardRefs.indexOf(ref)
             if (localIdx >= 0) lastSelectedInShelf[activeShelf.category] = localIdx
         }
-        for (sr in renderedShelves) {
-            val isActive = sr === activeShelf
-            sr.headerLabel.setTextColor(if (isActive) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
+        if (activeShelf != null && activeShelf.category != activeCategory) {
+            activeCategory = activeShelf.category
+            for (sr in renderedShelves) {
+                sr.container.visibility = if (sr.category == activeCategory) View.VISIBLE else View.GONE
+            }
         }
+        updateCategoryTabStyles()
         val item = displayEntry.primaryItem
         lastFocusedPath = item.path
         focusedRowPath = item.path
@@ -3059,52 +3050,130 @@ class MainActivity : Activity() {
         heroDeleteBtn.visibility = if (displayEntry.isGroupedShow) View.GONE else View.VISIBLE
     }
 
+    private fun categoryTabDrawable(active: Boolean, focused: Boolean): LayerDrawable {
+        val underlineColor = when {
+            focused -> ACCENT_GOLD
+            active -> 0xB8F9BA17.toInt()
+            else -> Color.TRANSPARENT
+        }
+        val bgColor = if (focused) 0x22FFFFFF else Color.TRANSPARENT
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(4).toFloat()
+            setColor(bgColor)
+        }
+        val bar = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(2).toFloat()
+            setColor(underlineColor)
+        }
+        return LayerDrawable(arrayOf(bg, bar)).apply {
+            setLayerInset(1, 0, dp(29), 0, 0)
+        }
+    }
+
+    private fun updateCategoryTabStyles() {
+        for (cat in visibleCategories) {
+            val tv = categoryTabs[cat] ?: continue
+            val isActive = cat == activeCategory
+            val isFocused = tv.hasFocus()
+            tv.setTextColor(
+                when {
+                    isFocused -> 0xFFFFFFFF.toInt()
+                    isActive -> 0xFFFDE68A.toInt()
+                    else -> 0xFFA1A1AA.toInt()
+                }
+            )
+            tv.background = categoryTabDrawable(active = isActive, focused = isFocused)
+        }
+    }
+
+    private fun switchActiveCategory(category: ShelfCategory, focusCards: Boolean) {
+        val targetShelf = renderedShelves.firstOrNull { it.category == category } ?: return
+        activeCategory = category
+        for (sr in renderedShelves) {
+            sr.container.visibility = if (sr.category == category) View.VISIBLE else View.GONE
+        }
+        val remembered = (lastSelectedInShelf[category] ?: 0).coerceIn(0, targetShelf.cardRefs.lastIndex)
+        val targetRef = targetShelf.cardRefs[remembered]
+        val globalIdx = renderedRows.indexOf(targetRef)
+        if (globalIdx >= 0) {
+            selectItem(globalIdx)
+        }
+        updateCategoryTabStyles()
+        rebuildRowFocusChain()
+        if (focusCards) {
+            targetRef.cardView.post {
+                if (!isFinishing && !isDestroyed) {
+                    targetRef.cardView.requestFocus()
+                    ensureVisibleWithMargin(targetRef.cardView)
+                }
+            }
+        }
+    }
+
     private fun rebuildRowFocusChain() {
         if (renderedRows.isEmpty()) {
             refreshButton.nextFocusDownId = View.NO_ID
             return
         }
-        val activeCard = renderedRows.getOrNull(selectedIndex)?.cardView ?: renderedRows.first().cardView
+        val activeShelf = renderedShelves.firstOrNull { it.category == activeCategory }
+            ?: renderedShelves.firstOrNull()
+        val activeTab = activeShelf?.let { categoryTabs[it.category] }
+        val activeCard = activeShelf?.let { s ->
+            val remembered = (lastSelectedInShelf[s.category] ?: 0).coerceIn(0, s.cardRefs.lastIndex)
+            s.cardRefs[remembered].cardView
+        } ?: renderedRows.first().cardView
+
         val hasInfo = heroInfoBtn.visibility == View.VISIBLE
         val trailingBtn = if (heroEpisodesBtn.visibility == View.VISIBLE) heroEpisodesBtn else heroDeleteBtn
+        val belowHeroId = activeTab?.id ?: activeCard.id
 
         refreshButton.nextFocusDownId = heroPlayBtn.id
 
         heroPlayBtn.nextFocusLeftId = heroPlayBtn.id
         heroPlayBtn.nextFocusRightId = if (hasInfo) heroInfoBtn.id else trailingBtn.id
         heroPlayBtn.nextFocusUpId = refreshButton.id
-        heroPlayBtn.nextFocusDownId = activeCard.id
+        heroPlayBtn.nextFocusDownId = belowHeroId
 
         if (hasInfo) {
             heroInfoBtn.nextFocusLeftId = heroPlayBtn.id
             heroInfoBtn.nextFocusRightId = trailingBtn.id
             heroInfoBtn.nextFocusUpId = refreshButton.id
-            heroInfoBtn.nextFocusDownId = activeCard.id
+            heroInfoBtn.nextFocusDownId = belowHeroId
         }
 
         trailingBtn.nextFocusLeftId = if (hasInfo) heroInfoBtn.id else heroPlayBtn.id
         trailingBtn.nextFocusRightId = trailingBtn.id
         trailingBtn.nextFocusUpId = refreshButton.id
-        trailingBtn.nextFocusDownId = activeCard.id
+        trailingBtn.nextFocusDownId = belowHeroId
 
-        for (sIdx in renderedShelves.indices) {
-            val shelf = renderedShelves[sIdx]
+        for (tIdx in visibleCategories.indices) {
+            val cat = visibleCategories[tIdx]
+            val tab = categoryTabs[cat] ?: continue
+            val prevTab = visibleCategories.getOrNull(tIdx - 1)?.let { categoryTabs[it] }
+            val nextTab = visibleCategories.getOrNull(tIdx + 1)?.let { categoryTabs[it] }
+            val shelfForTab = renderedShelves.firstOrNull { it.category == cat }
+            val rememberedCard = shelfForTab?.let { s ->
+                val rem = (lastSelectedInShelf[cat] ?: 0).coerceIn(0, s.cardRefs.lastIndex)
+                s.cardRefs[rem].cardView
+            } ?: activeCard
+            tab.nextFocusUpId = heroPlayBtn.id
+            tab.nextFocusDownId = rememberedCard.id
+            tab.nextFocusLeftId = prevTab?.id ?: tab.id
+            tab.nextFocusRightId = nextTab?.id ?: tab.id
+        }
+
+        // Pressing UP from ANY card in ANY category goes straight to that category's tab,
+        // keeping the exact item locked in the Hero so one more UP reaches Play / Info / Episodes / Delete!
+        for (shelf in renderedShelves) {
             val cards = shelf.cardRefs
             if (cards.isEmpty()) continue
-            val prevShelf = renderedShelves.getOrNull(sIdx - 1)
-            val nextShelf = renderedShelves.getOrNull(sIdx + 1)
-            val prevTargetId = prevShelf?.let { ps ->
-                val remembered = (lastSelectedInShelf[ps.category] ?: 0).coerceIn(0, ps.cardRefs.lastIndex)
-                ps.cardRefs[remembered].cardView.id
-            } ?: heroPlayBtn.id
-            val nextTargetId = nextShelf?.let { ns ->
-                val remembered = (lastSelectedInShelf[ns.category] ?: 0).coerceIn(0, ns.cardRefs.lastIndex)
-                ns.cardRefs[remembered].cardView.id
-            }
+            val upId = categoryTabs[shelf.category]?.id ?: heroPlayBtn.id
             for (i in cards.indices) {
                 val card = cards[i].cardView
-                card.nextFocusUpId = prevTargetId
-                card.nextFocusDownId = nextTargetId ?: card.id
+                card.nextFocusUpId = upId
+                card.nextFocusDownId = card.id
                 card.nextFocusLeftId = if (i == 0) card.id else cards[i - 1].cardView.id
                 card.nextFocusRightId = if (i == cards.lastIndex) card.id else cards[i + 1].cardView.id
             }
@@ -3310,18 +3379,6 @@ class MainActivity : Activity() {
         }
         frontWrap.addView(inner, FrameLayout.LayoutParams(-1, -1))
 
-        val progressBarTrack = FrameLayout(this).apply {
-            setBackgroundColor(0x9909090B.toInt())
-            visibility = View.GONE
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        val progressBarFill = View(this).apply {
-            setBackgroundColor(ACCENT_GOLD)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        progressBarTrack.addView(progressBarFill, FrameLayout.LayoutParams(0, -1, Gravity.START))
-        frontWrap.addView(progressBarTrack, FrameLayout.LayoutParams(-1, dp(3), Gravity.BOTTOM))
-
         val borderView = View(this).apply {
             background = thumbBorderDrawable(focused = false)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -3341,19 +3398,16 @@ class MainActivity : Activity() {
             previewThumb = previewThumb,
             borderView = borderView,
             badgeLabel = badgeLabel,
-            progressBarTrack = progressBarTrack,
-            progressBarFill = progressBarFill,
             fallbackFooter = fallbackFooter,
             fallbackTitle = fallbackTitle
         )
         updateCardBadge(ref, effectiveDuration)
-        updateCardProgressBar(ref, effectiveDuration)
 
         card.setOnClickListener {
             if (displayEntry.isGroupedShow) {
                 showEpisodesDialog(displayEntry)
             } else {
-                requestPlayItem(displayEntry.primaryItem)
+                openInTclPlayer(displayEntry.primaryItem)
             }
         }
         card.setOnFocusChangeListener { v, focused ->
@@ -3500,6 +3554,95 @@ class MainActivity : Activity() {
     }
 
 
+    private fun frameBrightnessStats(bitmap: Bitmap): Pair<Float, Float> {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0 || bitmap.isRecycled) return 0f to 0f
+        val cols = 16
+        val rows = 16
+        val lumas = FloatArray(cols * rows)
+        var sum = 0f
+        var idx = 0
+        for (ry in 0 until rows) {
+            val y = ((ry + 0.5f) * h / rows).toInt().coerceIn(0, h - 1)
+            for (cx in 0 until cols) {
+                val x = ((cx + 0.5f) * w / cols).toInt().coerceIn(0, w - 1)
+                val px = bitmap.getPixel(x, y)
+                val luma = 0.2126f * Color.red(px) + 0.7152f * Color.green(px) + 0.0722f * Color.blue(px)
+                lumas[idx++] = luma
+                sum += luma
+            }
+        }
+        lumas.sort()
+        val mean = sum / lumas.size
+        val p95 = lumas[(lumas.size * 95 / 100).coerceIn(0, lumas.lastIndex)]
+        return mean to p95
+    }
+
+    private fun isLikelyBlackFrame(bitmap: Bitmap): Boolean {
+        val (mean, p95) = frameBrightnessStats(bitmap)
+        return mean < 18f && p95 < 42f
+    }
+
+    private fun extractNonBlackFrame(
+        retriever: MediaMetadataRetriever,
+        durationMs: Long,
+        targetW: Int,
+        targetH: Int,
+        initialCandidate: Bitmap?
+    ): Bitmap? {
+        var bestBitmap: Bitmap? = initialCandidate
+        var bestScore = if (initialCandidate != null && !initialCandidate.isRecycled) {
+            val (m, p) = frameBrightnessStats(initialCandidate)
+            m + p
+        } else -1f
+
+        val candidateUs = linkedSetOf<Long>()
+        if (durationMs > 5_000L) {
+            val maxUs = ((durationMs - 2_000L).coerceAtLeast(1_500L)) * 1_000L
+            for (pct in intArrayOf(12, 22, 35, 50, 65)) {
+                candidateUs.add(((durationMs * pct) / 100L * 1_000L).coerceIn(1_500_000L, maxUs))
+            }
+            if (durationMs > 90_000L) {
+                candidateUs.add(18_000_000L.coerceAtMost(maxUs))
+                candidateUs.add(45_000_000L.coerceAtMost(maxUs))
+            }
+        } else {
+            candidateUs.add(1_000_000L)
+        }
+
+        for (tsUs in candidateUs) {
+            val raw = try {
+                retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val scaled = scaleDownIfLarge(raw, targetW, targetH)
+            if (scaled == null || scaled.isRecycled) continue
+            val (mean, p95) = frameBrightnessStats(scaled)
+            val score = mean + p95
+            if (mean >= 18f || p95 >= 42f) {
+                return scaled
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestBitmap = scaled
+            }
+        }
+
+        if (bestBitmap == null) {
+            val fallbackRaw = try {
+                retriever.frameAtTime
+            } catch (_: Exception) {
+                null
+            }
+            if (fallbackRaw != null) {
+                bestBitmap = scaleDownIfLarge(fallbackRaw, targetW, targetH)
+            }
+        }
+        return bestBitmap
+    }
+
     private fun loadThumbnailAndMetaAsync(
         ref: PosterCardRef,
         generation: Int,
@@ -3559,7 +3702,9 @@ class MainActivity : Activity() {
             var subtitlesChecked = subtitlesAlreadyChecked
             var ambientColor = cachedMeta?.ambientColor ?: 0
 
-            val needsRetriever = durationMs <= 0L || widthPx <= 0 || heightPx <= 0 || (bitmap == null && cachedTmdb?.matched != true)
+            val initialThumbBlack = bitmap != null && cachedTmdb?.matched != true && isLikelyBlackFrame(bitmap)
+            val needsRetriever = durationMs <= 0L || widthPx <= 0 || heightPx <= 0 ||
+                ((bitmap == null || initialThumbBlack) && cachedTmdb?.matched != true)
             if (needsRetriever) {
                 val retriever = MediaMetadataRetriever()
                 try {
@@ -3581,18 +3726,11 @@ class MainActivity : Activity() {
                             heightPx = swap
                         }
                     }
-                    if (bitmap == null && cachedTmdb?.matched != true) {
-                        val frame = if (durationMs > 5000L) {
-                            val probeUs = (durationMs * 100L).coerceIn(1_500_000L, 15_000_000L)
-                            retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                ?: retriever.getFrameAtTime(2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                ?: retriever.frameAtTime
-                        } else {
-                            retriever.frameAtTime
-                        }
+                    if ((bitmap == null || initialThumbBlack) && cachedTmdb?.matched != true) {
+                        val frame = extractNonBlackFrame(retriever, durationMs, targetW, targetH, bitmap)
                         if (frame != null) {
-                            bitmap = scaleDownIfLarge(frame, targetW, targetH)
-                            if (bitmap != null) thumbnailCache.put(key, bitmap)
+                            bitmap = frame
+                            thumbnailCache.put(key, frame)
                         }
                     }
                 } catch (_: Exception) {
@@ -3634,7 +3772,6 @@ class MainActivity : Activity() {
                     }
                 }
                 updateCardBadge(ref, finalDuration)
-                updateCardProgressBar(ref, finalDuration)
                 if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
                     updateHeroFor(ref.displayEntry)
                     val durChanged = finalDuration > 0L && focusedCardDurationMs != finalDuration
@@ -3760,7 +3897,6 @@ class MainActivity : Activity() {
                     }
                 }
                 updateCardBadge(ref, durationMs)
-                updateCardProgressBar(ref, durationMs)
                 if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
                     updateHeroFor(ref.displayEntry)
                     rebuildRowFocusChain()
@@ -3820,134 +3956,6 @@ class MainActivity : Activity() {
     private fun effectiveDurationForItem(item: VideoItem): Long {
         val meta = videoMetaCache[cacheKey(item)]
         return if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
-    }
-
-    private fun requestPlayItem(item: VideoItem) {
-        val file = File(item.path)
-        if (!file.exists()) {
-            Toast.makeText(this, "File no longer exists. Refreshing list…", Toast.LENGTH_SHORT).show()
-            loadMoviesAsync(preserveFocus = false, forceRebuild = true)
-            return
-        }
-        val durMs = effectiveDurationForItem(item)
-        val savedPosMs = getSavedProgress(item.path)
-        if (savedPosMs >= CONTINUE_MIN_MS && (durMs <= 0L || savedPosMs < (durMs * WATCHED_RATIO).toLong())) {
-            showContinueOrRestartDialog(item, savedPosMs, durMs)
-        } else {
-            openInTclPlayer(item, 0L)
-        }
-    }
-
-    private fun showContinueOrRestartDialog(item: VideoItem, savedPosMs: Long, durMs: Long) {
-        stopHoverPreview()
-        activeDialog?.dismiss()
-        isDeleteDialogShowing = true
-
-        val dialog = Dialog(this)
-        activeDialog = dialog
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(26), dp(24), dp(26), dp(22))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(0xFF141418.toInt())
-                setStroke(dp(1), 0xFF2B2B34.toInt())
-            }
-        }
-
-        val tmdb = entryForItem(item)
-        val titleStr = if (tmdb != null && tmdb.matched && tmdb.displayTitle.isNotEmpty()) {
-            if (tmdb.mediaType == "tv") {
-                val epLabel = TmdbMetadataStore.formatEpisodeLabel(tmdb.seasonNumber, tmdb.episodeNumber, endEpisode = tmdb.endEpisode)
-                val showBase = tmdb.showName.ifEmpty { tmdb.displayTitle }
-                if (epLabel.isNotEmpty()) "$showBase · $epLabel" else showBase
-            } else tmdb.displayTitle
-        } else {
-            item.cleanTitle
-        }
-
-        panel.addView(TextView(this).apply {
-            text = "Continue watching?"
-            textSize = 20f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(0xFFFAFAFA.toInt())
-        })
-        panel.addView(TextView(this).apply {
-            text = titleStr
-            textSize = 14.5f
-            setTextColor(0xFFE4E4E7.toInt())
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(6), 0, 0)
-        })
-
-        val posLabel = formatDuration(savedPosMs)
-        val durLabel = if (durMs > 0L) " of ${formatDuration(durMs)}" else ""
-        panel.addView(TextView(this).apply {
-            text = "Around $posLabel$durLabel watched (estimated from session time in TCL Media Player)."
-            textSize = 12.5f
-            setTextColor(0xFFA1A1AA.toInt())
-            setPadding(0, dp(6), 0, dp(14))
-        })
-
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        val continueBtn = makeActionButton("▶  Continue", role = ButtonRole.PRIMARY) {
-            dialog.dismiss()
-            openInTclPlayer(item, savedPosMs)
-        }.apply {
-            id = View.generateViewId()
-            minWidth = dp(126)
-            gravity = Gravity.CENTER
-        }
-        val restartBtn = makeActionButton("↺  From beginning", role = ButtonRole.SECONDARY) {
-            dialog.dismiss()
-            setSavedProgress(item.path, 0L)
-            updateAllCardProgressBars()
-            openInTclPlayer(item, 0L)
-        }.apply {
-            id = View.generateViewId()
-            minWidth = dp(148)
-            gravity = Gravity.CENTER
-        }
-        val watchedBtn = makeActionButton("Mark watched", role = ButtonRole.SECONDARY) {
-            dialog.dismiss()
-            setSavedProgress(item.path, 0L)
-            updateAllCardProgressBars()
-        }.apply {
-            id = View.generateViewId()
-            minWidth = dp(122)
-            gravity = Gravity.CENTER
-        }
-
-        continueBtn.nextFocusLeftId = continueBtn.id
-        continueBtn.nextFocusRightId = restartBtn.id
-        restartBtn.nextFocusLeftId = continueBtn.id
-        restartBtn.nextFocusRightId = watchedBtn.id
-        watchedBtn.nextFocusLeftId = restartBtn.id
-        watchedBtn.nextFocusRightId = watchedBtn.id
-
-        actions.addView(continueBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
-        actions.addView(restartBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
-        actions.addView(watchedBtn, LinearLayout.LayoutParams(-2, dp(42)))
-        panel.addView(actions)
-
-        dialog.setContentView(panel)
-        dialog.window?.setLayout(dp(560), LinearLayout.LayoutParams.WRAP_CONTENT)
-        dialog.setOnDismissListener {
-            if (activeDialog === dialog) {
-                activeDialog = null
-                isDeleteDialogShowing = false
-            }
-        }
-        dialog.show()
-        continueBtn.post { continueBtn.requestFocus() }
     }
 
     private fun showUpNextCountdownDialog(finishedEp: VideoItem, nextEp: VideoItem) {
@@ -4025,7 +4033,7 @@ class MainActivity : Activity() {
             upNextRunnable?.let { mainHandler.removeCallbacks(it) }
             upNextRunnable = null
             dialog.dismiss()
-            openInTclPlayer(nextEp, 0L)
+            openInTclPlayer(nextEp)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(126)
@@ -4062,7 +4070,7 @@ class MainActivity : Activity() {
                 if (remaining <= 0) {
                     upNextRunnable = null
                     dialog.dismiss()
-                    openInTclPlayer(nextEp, 0L)
+                    openInTclPlayer(nextEp)
                 } else {
                     countdownText.text = "Playing in ${remaining}s…"
                     mainHandler.postDelayed(this, 1000L)
@@ -4087,89 +4095,89 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(tick, 1000L)
     }
 
-    private fun openInTclPlayer(item: VideoItem, startPosMs: Long = 0L) {
+    private fun buildTclFileUri(file: File): Uri {
+        val rawPath = file.absolutePath
+        // Many TCL MediaPlayer builds read uri.toString() directly instead of uri.getPath().
+        // Passing raw "file://<path>" avoids broken %20/%5B/%5D/%26 escapes on filenames with
+        // spaces, brackets, or ampersands, while keeping Uri.fromFile() for #, ?, or %.
+        return if (rawPath.contains('#') || rawPath.contains('?') || rawPath.contains('%')) {
+            Uri.fromFile(file)
+        } else {
+            Uri.parse("file://$rawPath")
+        }
+    }
+
+    private fun resolveReadableTclFile(item: VideoItem): File? {
+        val rawFile = File(item.path)
+        if (!rawFile.exists()) return null
+        val canonical = try { rawFile.canonicalFile } catch (_: Exception) { rawFile }
+        // Avoid turning a readable /storage/<USB-UUID> path into a restricted /mnt/media_rw/ path.
+        return if (rawFile.absolutePath.startsWith("/storage/") && canonical.absolutePath.startsWith("/mnt/")) {
+            rawFile
+        } else {
+            canonical
+        }
+    }
+
+    private fun openInTclPlayer(item: VideoItem) {
         val tmdbEntry = entryForItem(item)
         lastFocusedPath = item.path
         saveLastPlayed(item, tmdbEntry)
 
-        val rawFile = File(item.path)
-        if (!rawFile.exists()) {
+        val file = resolveReadableTclFile(item)
+        if (file == null || !file.exists()) {
             Toast.makeText(this, "File no longer exists. Refreshing list…", Toast.LENGTH_SHORT).show()
             loadMoviesAsync(preserveFocus = false, forceRebuild = true)
             return
         }
-        val file = try { rawFile.canonicalFile } catch (_: Exception) { rawFile }
+        if (file.length() <= 0L) {
+            Toast.makeText(this, "This video file appears to be empty (0 bytes).", Toast.LENGTH_LONG).show()
+            return
+        }
+
         val mime = if (item.mime.isBlank() || item.mime == "application/octet-stream" || !item.mime.startsWith("video/")) {
             guessMimeType(item.name)
         } else {
             item.mime
         }
 
-        // Record elapsed-time playback session for Continue Watching & Auto-Play Next Episode.
+        // Track elapsed session time solely for Auto-Play Next Episode on TV shows.
         activePlaybackPath = item.path
         activePlaybackItem = item
         activePlaybackStartedMs = System.currentTimeMillis()
         activePlaybackDurationMs = effectiveDurationForItem(item)
-        activePlaybackBasePosMs = startPosMs.coerceAtLeast(0L)
         activePlaybackTmdbTvId = if (tmdbEntry != null && tmdbEntry.matched && tmdbEntry.mediaType == "tv") {
             tmdbEntry.tmdbId
         } else -1
 
-        // Primary: direct file:// URI required by TCL's built-in media player activity.
-        // Switching to content:// first caused "Unable to get the media resource file" on every file.
-        val fileUri = Uri.fromFile(file)
-        val tclFileIntent = Intent(Intent.ACTION_VIEW).apply {
+        val fileUri = buildTclFileUri(file)
+
+        // Primary: clean ACTION_VIEW directly to TCL's built-in player (no CLEAR_TOP / EXTRA_STREAM / resume extras).
+        val tclIntent = Intent(Intent.ACTION_VIEW).apply {
             setClassName(TCL_PACKAGE, TCL_ACTIVITY)
             setDataAndType(fileUri, mime)
-            putExtra(Intent.EXTRA_STREAM, fileUri)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            if (startPosMs > 0L) {
-                putExtra("play_position", startPosMs)
-                putExtra("position", startPosMs.toInt())
-                putExtra("start_time", startPosMs)
-            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            startActivity(tclFileIntent)
+            startActivity(tclIntent)
             return
         } catch (_: Exception) {
         }
 
-        // Fallback if the TCL player activity isn't available or rejects the intent.
-        openWithSystemChooser(item, mime, file)
-    }
-
-    private fun openWithSystemChooser(item: VideoItem, mimeOverride: String? = null, fileOverride: File? = null) {
-        val rawFile = fileOverride ?: File(item.path)
-        if (!rawFile.exists()) {
-            Toast.makeText(this, "File no longer exists.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val file = try { rawFile.canonicalFile } catch (_: Exception) { rawFile }
-        val mime = mimeOverride ?: if (item.mime.isBlank() || item.mime == "application/octet-stream" || !item.mime.startsWith("video/")) {
-            guessMimeType(item.name)
-        } else {
-            item.mime
-        }
-        val contentUri = item.uri
-        val fallbackUri = contentUri ?: Uri.fromFile(file)
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(fallbackUri, mime)
-            if (contentUri != null) {
-                clipData = ClipData.newRawUri(item.name, contentUri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
+        // Secondary retry: same TCL player activity with wildcard "video/*" MIME type.
+        val tclWildcardIntent = Intent(Intent.ACTION_VIEW).apply {
+            setClassName(TCL_PACKAGE, TCL_ACTIVITY)
+            setDataAndType(fileUri, "video/*")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            val chooser = Intent.createChooser(viewIntent, "Open with…").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(chooser)
+            startActivity(tclWildcardIntent)
         } catch (e: Exception) {
             Toast.makeText(
                 this,
-                "Couldn't open media player: ${e.localizedMessage ?: "unknown error"}",
+                "TCL Media Player couldn't open this file: ${e.localizedMessage ?: "unknown error"}",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -4407,33 +4415,21 @@ class MainActivity : Activity() {
             minWidth = dp(104)
             gravity = Gravity.CENTER
         }
-        val openWithBtn = makeActionButton("Open with…", role = ButtonRole.SECONDARY) {
-            launchingPlay = true
-            dialog.dismiss()
-            openWithSystemChooser(item)
-        }.apply {
-            id = View.generateViewId()
-            minWidth = dp(116)
-            gravity = Gravity.CENTER
-        }
         val playBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY) {
             launchingPlay = true
             dialog.dismiss()
-            requestPlayItem(item)
+            openInTclPlayer(item)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(112)
             gravity = Gravity.CENTER
         }
-        playBtn.nextFocusRightId = openWithBtn.id
+        playBtn.nextFocusRightId = closeBtn.id
         playBtn.nextFocusLeftId = playBtn.id
-        openWithBtn.nextFocusLeftId = playBtn.id
-        openWithBtn.nextFocusRightId = closeBtn.id
-        closeBtn.nextFocusLeftId = openWithBtn.id
+        closeBtn.nextFocusLeftId = playBtn.id
         closeBtn.nextFocusRightId = closeBtn.id
 
         buttons.addView(playBtn, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(10) })
-        buttons.addView(openWithBtn, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(10) })
         buttons.addView(closeBtn, LinearLayout.LayoutParams(-2, dp(44)))
         body.addView(buttons)
         panel.addView(body)
@@ -4836,7 +4832,7 @@ class MainActivity : Activity() {
             }
             playCard.setOnClickListener {
                 dialog.dismiss()
-                requestPlayItem(epItem)
+                openInTclPlayer(epItem)
             }
 
             val infoBtn = if (epEntry != null && epEntry.matched) {

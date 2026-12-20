@@ -1,4 +1,16 @@
-# Wiesflix (Movies TV app) v4.0
+# Wiesflix (Movies TV app) v4.1
+
+Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.1 changes (Category tab navigation, auto-hide storage bars, TCL raw file:// fix, TV season title matching & black thumbnail replacement)
+- **Removed Continue Watching / Watch from Beginning & progress bars:** Clicking any video plays immediately in TCL’s built-in media player with no resume dialog or watched-proportion bar. (TV **Auto-play next episode** with its On/Off toggle in the Episodes picker remains intact.)
+- **Auto-hide top storage meters:** The internal and USB storage bars fade out while browsing movies and smoothly appear when navigating up to the top header (`Refresh`).
+- **Category tabs above a single active shelf (fixes TV/Other hero navigation):** Movies, TV Shows, and Other now appear as clean underline text tabs (only non-empty categories shown). Pressing **UP** from any card in any category lands on its tab and **UP** again goes straight to that exact item’s **Play / Info / Episodes / Delete** bar (then **Refresh**).
+- **TCL built-in player only (`file://` URI fix):** Removed the **Open with…** button and external player chooser completely. Launches `com.tcl.ui_mediaCenter` with raw unencoded `file://` URIs when paths lack `#`/`?`/`%` (avoiding broken `%20`/`%5B`/`%5D`/`%26` lookups inside TCL’s player), keeps `/storage/` paths (avoiding `/mnt/media_rw/`), strips extra `CLEAR_TOP`/`EXTRA_STREAM`/resume flags, and retries with `video/*` on the same TCL player activity if a specific MIME type is rejected.
+- **Full-season TV episode title matching (`MATCHER_VERSION = 4`):** Extracts episode title hints from filenames (e.g. `Phineas and Ferb - S02E35 - Phineas and Ferbs Christmas Vacation ... [UTR]`), scans the full cached season (and Season 0 Specials) when TMDB episode numbering or runtime disagrees with TVDB/broadcast numbering, and falls back to show-level grouping so matched TV episodes always join their show card instead of landing in **Other**.
+- **Automatic near-black thumbnail replacement:** Samples frame brightness across a 16×16 grid (`mean < 18 && p95 < 42`); near-black frames are automatically replaced by probing multiple timestamps (`12%`, `22%`, `35%`, `50%`, `65%`, plus `18s`/`45s` on longer videos).
+
+## Previous v4.0 changes
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
 

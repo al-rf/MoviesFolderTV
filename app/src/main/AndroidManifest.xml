@@ -29,6 +29,7 @@
         <activity
             android:name=".MainActivity"
             android:banner="@drawable/tv_banner_art"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:screenOrientation="landscape">
             <intent-filter>

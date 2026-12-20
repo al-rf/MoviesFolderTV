@@ -38,6 +38,7 @@ import android.text.format.DateFormat
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.Window
@@ -211,6 +212,7 @@ class MainActivity : Activity() {
 
     private var isPaused = false
     private var isDeleteDialogShowing = false
+    private var activeDialog: Dialog? = null
     private var wasPaused = false
 
     private val endTimeTicker = object : Runnable {
@@ -240,6 +242,7 @@ class MainActivity : Activity() {
         private const val AMBIENT_DEBOUNCE_MS = 90L
         private const val MIN_PREVIEW_DURATION_MS = 6_000L
         private const val TAG_TMDB_ART = "tmdb_art"
+        private val SORT_LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""", RegexOption.IGNORE_CASE)
         private const val TCL_PACKAGE = "com.tcl.ui_mediaCenter"
         private const val TCL_ACTIVITY = "com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity"
         private val VIDEO_EXTENSIONS = setOf(
@@ -303,6 +306,40 @@ class MainActivity : Activity() {
         requestPermissionsOrScan()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && activeDialog == null && !isPaused && !isFinishing && !isDestroyed) {
+            val rowPath = focusedRowPath
+            if (rowPath != null) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_INFO,
+                    KeyEvent.KEYCODE_MENU,
+                    KeyEvent.KEYCODE_BUTTON_Y,
+                    KeyEvent.KEYCODE_I -> {
+                        val item = allItems.firstOrNull { it.path == rowPath }
+                        if (item != null) {
+                            val metaNow = videoMetaCache[cacheKey(item)]
+                            val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
+                            val entryNow = lookupTmdbEntry(item, durNow)
+                            if (entryNow != null && entryNow.matched) {
+                                showMovieInfoDialog(item, entryNow, durNow, metaNow?.hasSubtitles == true)
+                                return true
+                            }
+                        }
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                        val item = allItems.firstOrNull { it.path == rowPath }
+                        if (item != null) {
+                            openInTclPlayer(item)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onPause() {
         super.onPause()
         isPaused = true
@@ -337,6 +374,8 @@ class MainActivity : Activity() {
         backdropGeneration.incrementAndGet()
         stopFolderWatchers()
         stopHoverPreview()
+        activeDialog?.dismiss()
+        activeDialog = null
         headerColorAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
@@ -618,12 +657,21 @@ class MainActivity : Activity() {
         return if (local != null && !local.isRecycled) local else null
     }
 
+    private fun sortKeyFor(item: VideoItem): String {
+        val raw = displayTitleFor(item).trim().lowercase(Locale.US)
+        val stripped = raw.replace(SORT_LEADING_ARTICLE_REGEX, "").trim()
+        return stripped.ifEmpty { raw }
+    }
+
     private fun sortItems(items: List<VideoItem>): List<VideoItem> {
         return when (sortMode) {
-            SortMode.ALPHABETIC -> items.sortedBy { displayTitleFor(it).lowercase(Locale.US) }
+            SortMode.ALPHABETIC -> items.sortedWith(
+                compareBy<VideoItem> { sortKeyFor(it) }
+                    .thenBy { displayTitleFor(it).lowercase(Locale.US) }
+            )
             SortMode.RECENT -> items.sortedWith(
                 compareByDescending<VideoItem> { it.modifiedMs }
-                    .thenBy { displayTitleFor(it).lowercase(Locale.US) }
+                    .thenBy { sortKeyFor(it) }
             )
         }
     }
@@ -1659,6 +1707,7 @@ class MainActivity : Activity() {
                     val rawPath = if (pathCol >= 0) c.getString(pathCol) else null
                     val actualPath = rawPath ?: File(dir, name).absolutePath
                     val file = File(actualPath)
+                    if (rawPath != null && !file.exists()) continue
                     if (file.exists() && file.name.startsWith(".")) continue
 
                     val sizeFromStore = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
@@ -1926,8 +1975,13 @@ class MainActivity : Activity() {
             refreshButton.nextFocusDownId = View.NO_ID
             return
         }
-        sortButton.nextFocusDownId = renderedRows.first().playCard.id
-        refreshButton.nextFocusDownId = renderedRows.first().playCard.id
+        val firstRow = renderedRows.first()
+        sortButton.nextFocusDownId = firstRow.playCard.id
+        refreshButton.nextFocusDownId = if (firstRow.infoBtn.visibility == View.VISIBLE) {
+            firstRow.infoBtn.id
+        } else {
+            firstRow.deleteBtn.id
+        }
 
         for (i in renderedRows.indices) {
             val row = renderedRows[i]
@@ -1974,6 +2028,14 @@ class MainActivity : Activity() {
             String.format(Locale.US, "★ %.1f", entry.voteAverage)
         } else {
             "TMDB"
+        }
+    }
+
+    private fun subtitleTextFor(item: VideoItem, entry: TmdbMetadataStore.TmdbEntry?): Pair<String, TextUtils.TruncateAt> {
+        return if (entry != null && entry.matched && entry.mediaType == "tv" && entry.episodeTitle.isNotEmpty()) {
+            entry.episodeTitle to TextUtils.TruncateAt.END
+        } else {
+            item.name to TextUtils.TruncateAt.MIDDLE
         }
     }
 
@@ -2138,12 +2200,13 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
 
+        val (initialSubText, initialSubEllipsize) = subtitleTextFor(item, cachedTmdb)
         val rawFilename = TextView(this).apply {
-            text = item.name
+            text = initialSubText
             textSize = 12.5f
             setTextColor(0xFF71717A.toInt())
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.MIDDLE
+            ellipsize = initialSubEllipsize
             setPadding(0, dp(3), 0, 0)
         }
 
@@ -2254,7 +2317,7 @@ class MainActivity : Activity() {
         }
         row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(44)))
 
-        loadThumbnailAndMetaAsync(item, thumb, previewThumb, cleanTitle, tmdbBadge, infoBtn, durationLabel, metaText, subBadge, generation, forceTmdb)
+        loadThumbnailAndMetaAsync(item, thumb, previewThumb, cleanTitle, rawFilename, tmdbBadge, infoBtn, durationLabel, metaText, subBadge, generation, forceTmdb)
         return row to RowNav(playCard, infoBtn, deleteBtn)
     }
 
@@ -2265,6 +2328,7 @@ class MainActivity : Activity() {
         thumb: ImageView,
         previewThumb: ImageView,
         cleanTitle: TextView,
+        subtitleLabel: TextView,
         tmdbBadge: TextView,
         infoBtn: TextView,
         durationLabel: TextView,
@@ -2301,7 +2365,7 @@ class MainActivity : Activity() {
         }
 
         if (hasCompleteMeta && (cachedTmdbArt != null || cachedBitmap != null && !cachedBitmap.isRecycled)) {
-            maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, tmdbBadge, infoBtn, knownDuration, generation, forceTmdb)
+            maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, subtitleLabel, tmdbBadge, infoBtn, knownDuration, generation, forceTmdb)
             return
         }
 
@@ -2451,7 +2515,7 @@ class MainActivity : Activity() {
                         scheduleHoverPreview(item, thumb, previewThumb, finalDuration)
                     }
                 }
-                maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, tmdbBadge, infoBtn, finalDuration, generation, forceTmdb)
+                maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, subtitleLabel, tmdbBadge, infoBtn, finalDuration, generation, forceTmdb)
             }
         }
     }
@@ -2461,6 +2525,7 @@ class MainActivity : Activity() {
         thumb: ImageView,
         previewThumb: ImageView,
         cleanTitle: TextView,
+        subtitleLabel: TextView,
         tmdbBadge: TextView,
         infoBtn: TextView,
         durationMs: Long,
@@ -2513,7 +2578,30 @@ class MainActivity : Activity() {
                 null
             }
             if (artBitmap == null && entry.artworkFile.isNotEmpty()) {
-                artBitmap = tmdbStore.loadArtworkBitmap(entry, targetW, targetH)
+                if (entry.isBackdrop) {
+                    // Decode w1280 backdrop ONCE (RGB_565) for both background & scaled card thumbnail.
+                    var fullBg = bgBackdropCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
+                    if (fullBg == null) {
+                        val bgW = maxOf(contentFrame.width, dp(960)).coerceAtMost(1280)
+                        val bgH = maxOf(contentFrame.height, dp(540)).coerceAtMost(720)
+                        fullBg = tmdbStore.loadArtworkBitmap(entry, bgW, bgH, Bitmap.Config.RGB_565)
+                        if (fullBg != null && !fullBg.isRecycled) {
+                            bgBackdropCache.put(entry.artworkFile, fullBg)
+                        }
+                    }
+                    if (fullBg != null && !fullBg.isRecycled) {
+                        artBitmap = if (fullBg.width > targetW || fullBg.height > targetH) {
+                            val scale = minOf(targetW.toFloat() / fullBg.width, targetH.toFloat() / fullBg.height)
+                            val dstW = (fullBg.width * scale).toInt().coerceAtLeast(1)
+                            val dstH = (fullBg.height * scale).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(fullBg, dstW, dstH, true)
+                        } else {
+                            fullBg
+                        }
+                    }
+                } else {
+                    artBitmap = tmdbStore.loadArtworkBitmap(entry, targetW, targetH)
+                }
                 if (artBitmap != null && !artBitmap.isRecycled) {
                     tmdbArtCache.put(entry.artworkFile, artBitmap)
                 }
@@ -2537,6 +2625,11 @@ class MainActivity : Activity() {
                 }
                 if (entry.displayTitle.isNotEmpty() && cleanTitle.text.toString() != entry.displayTitle) {
                     cleanTitle.text = entry.displayTitle
+                }
+                val (subText, subEllipsize) = subtitleTextFor(item, entry)
+                if (subtitleLabel.text.toString() != subText) {
+                    subtitleLabel.ellipsize = subEllipsize
+                    subtitleLabel.text = subText
                 }
                 if (entry.displayTitle.isNotEmpty()) {
                     thumb.contentDescription = "Artwork for ${entry.displayTitle}"
@@ -2664,9 +2757,11 @@ class MainActivity : Activity() {
         hasSubtitles: Boolean
     ) {
         stopHoverPreview()
+        activeDialog?.dismiss()
         isDeleteDialogShowing = true
 
         val dialog = Dialog(this)
+        activeDialog = dialog
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
 
@@ -2686,10 +2781,14 @@ class MainActivity : Activity() {
             clipToOutline = true
         }
 
-        // Top hero backdrop strip (reuses cached bitmap — zero network wait).
-        val heroBitmap = if (entry.artworkFile.isNotEmpty()) {
+        // Top hero backdrop strip (reuses cached w1280 bitmap, upgrading asynchronously if needed).
+        val cachedFullHero = if (entry.artworkFile.isNotEmpty()) {
             bgBackdropCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
-                ?: tmdbArtCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
+        } else {
+            null
+        }
+        val heroBitmap = cachedFullHero ?: if (entry.artworkFile.isNotEmpty()) {
+            tmdbArtCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
         } else {
             null
         }
@@ -2699,6 +2798,23 @@ class MainActivity : Activity() {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setImageBitmap(heroBitmap)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            if (cachedFullHero == null && entry.artworkFile.isNotEmpty()) {
+                val bgW = maxOf(contentFrame.width, dp(960)).coerceAtMost(1280)
+                val bgH = maxOf(contentFrame.height, dp(540)).coerceAtMost(720)
+                tmdbExecutor.execute {
+                    if (isFinishing || isDestroyed) return@execute
+                    val fullBmp = tmdbStore.loadArtworkBitmap(entry, bgW, bgH, Bitmap.Config.RGB_565)
+                        ?: return@execute
+                    if (!fullBmp.isRecycled) {
+                        bgBackdropCache.put(entry.artworkFile, fullBmp)
+                    }
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing && !fullBmp.isRecycled) {
+                            heroImg.setImageBitmap(fullBmp)
+                        }
+                    }
+                }
             }
             val heroScrim = View(this).apply {
                 background = GradientDrawable(
@@ -2721,8 +2837,13 @@ class MainActivity : Activity() {
             setPadding(dp(26), topPad, dp(26), dp(22))
         }
 
+        val isTvEpisode = entry.mediaType == "tv"
         body.addView(TextView(this).apply {
-            text = entry.displayTitle.ifEmpty { item.cleanTitle }
+            text = if (isTvEpisode && entry.showName.isNotEmpty()) {
+                entry.showName
+            } else {
+                entry.displayTitle.ifEmpty { item.cleanTitle }
+            }
             textSize = 24f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFFAFAFA.toInt())
@@ -2730,7 +2851,19 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
 
-        if (entry.tagline.isNotEmpty()) {
+        if (isTvEpisode && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+            val epCode = TmdbMetadataStore.formatEpisodeCode(entry.seasonNumber, entry.episodeNumber)
+            val epLine = if (entry.episodeTitle.isNotEmpty()) "$epCode  ·  ${entry.episodeTitle}" else epCode
+            body.addView(TextView(this).apply {
+                text = epLine
+                textSize = 14.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(0xFFFDE68A.toInt())
+                setPadding(0, dp(3), 0, 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        } else if (entry.tagline.isNotEmpty()) {
             body.addView(TextView(this).apply {
                 text = "\"${entry.tagline}\""
                 textSize = 13.5f
@@ -2807,7 +2940,7 @@ class MainActivity : Activity() {
             }
             if (entry.director.isNotEmpty()) {
                 credits.addView(TextView(this).apply {
-                    text = "Director: ${entry.director}"
+                    text = if (isTvEpisode) "Creator: ${entry.director}" else "Director: ${entry.director}"
                     textSize = 13f
                     setTextColor(0xFFD4D4D8.toInt())
                     maxLines = 1
@@ -2868,7 +3001,12 @@ class MainActivity : Activity() {
 
         dialog.setContentView(panel)
         dialog.window?.setLayout(dp(640), LinearLayout.LayoutParams.WRAP_CONTENT)
-        dialog.setOnDismissListener { isDeleteDialogShowing = false }
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                isDeleteDialogShowing = false
+            }
+        }
         dialog.show()
         playBtn.post { playBtn.requestFocus() }
     }
@@ -2900,7 +3038,17 @@ class MainActivity : Activity() {
         val durForDel = if (item.durationMs > 0L) item.durationMs else metaForDel?.durationMs ?: 0L
         val tmdbForDel = lookupTmdbEntry(item, durForDel)
         val shownTitle = if (tmdbForDel != null && tmdbForDel.matched && tmdbForDel.displayTitle.isNotEmpty()) {
-            if (tmdbForDel.year > 0) "${tmdbForDel.displayTitle} (${tmdbForDel.year})" else tmdbForDel.displayTitle
+            if (tmdbForDel.mediaType == "tv") {
+                if (tmdbForDel.episodeTitle.isNotEmpty()) {
+                    "${tmdbForDel.displayTitle} — ${tmdbForDel.episodeTitle}"
+                } else {
+                    tmdbForDel.displayTitle
+                }
+            } else if (tmdbForDel.year > 0) {
+                "${tmdbForDel.displayTitle} (${tmdbForDel.year})"
+            } else {
+                tmdbForDel.displayTitle
+            }
         } else {
             item.cleanTitle
         }
@@ -2975,8 +3123,15 @@ class MainActivity : Activity() {
             addView(panel, FrameLayout.LayoutParams(dp(480), -2))
         }
         stopHoverPreview()
+        activeDialog?.dismiss()
+        activeDialog = dialog
         isDeleteDialogShowing = true
-        dialog.setOnDismissListener { isDeleteDialogShowing = false }
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                isDeleteDialogShowing = false
+            }
+        }
         dialog.setContentView(wrapper)
         dialog.show()
         cancelBtn.post { cancelBtn.requestFocus() }
@@ -3450,6 +3605,8 @@ class MainActivity : Activity() {
 
         if (backdropFile == null) {
             currentBackdropFile = null
+            ambientGlowBack.visibility = View.VISIBLE
+            ambientGlowFront.visibility = View.VISIBLE
             ambientBackdropFront.animate().setListener(null).cancel()
             ambientBackdropFront.animate()
                 .alpha(0f)
@@ -3517,6 +3674,15 @@ class MainActivity : Activity() {
                 .alpha(1f)
                 .setDuration(420L)
                 .setInterpolator(focusInterpolator)
+                .setListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gen == backdropGeneration.get() && currentBackdropFile != null) {
+                            ambientGlowBack.visibility = View.INVISIBLE
+                            ambientGlowFront.visibility = View.INVISIBLE
+                        }
+                        ambientBackdropBack.animate().setListener(null)
+                    }
+                })
                 .start()
             return
         }
@@ -3534,6 +3700,8 @@ class MainActivity : Activity() {
                         ambientBackdropBack.alpha = 1f
                         ambientBackdropFront.setImageDrawable(null)
                         ambientBackdropFront.alpha = 0f
+                        ambientGlowBack.visibility = View.INVISIBLE
+                        ambientGlowFront.visibility = View.INVISIBLE
                     }
                     ambientBackdropFront.animate().setListener(null)
                 }

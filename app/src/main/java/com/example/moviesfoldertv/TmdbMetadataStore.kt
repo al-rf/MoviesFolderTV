@@ -15,9 +15,10 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Offline-cached TMDB movie matcher designed specifically for filenames that
- * usually omit the release year. Uses strict title similarity + video runtime
- * verification to avoid mismatching home videos and to disambiguate remakes.
+ * Offline-cached TMDB movie & TV episode matcher designed specifically for
+ * filenames that usually omit the release year. Detects S01E02 / 1x02 /
+ * "Season 1 Episode 2" patterns automatically and uses strict title similarity
+ * plus runtime verification to avoid mismatching home videos and remakes.
  */
 class TmdbMetadataStore(context: Context) {
 
@@ -37,7 +38,19 @@ class TmdbMetadataStore(context: Context) {
         val tagline: String = "",
         val overview: String = "",
         val director: String = "",
-        val cast: String = ""
+        val cast: String = "",
+        val mediaType: String = "movie",
+        val showName: String = "",
+        val seasonNumber: Int = 0,
+        val episodeNumber: Int = 0,
+        val episodeTitle: String = ""
+    )
+
+    data class TvEpisodeQuery(
+        val showTitle: String,
+        val year: Int?,
+        val season: Int,
+        val episode: Int
     )
 
     private data class Candidate(
@@ -78,6 +91,7 @@ class TmdbMetadataStore(context: Context) {
     companion object {
         private const val API_BASE = "https://api.themoviedb.org/3"
         private const val IMG_BACKDROP_BASE = "https://image.tmdb.org/t/p/w1280"
+        private const val IMG_STILL_BASE = "https://image.tmdb.org/t/p/w780"
         private const val IMG_POSTER_BASE = "https://image.tmdb.org/t/p/w342"
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 6_000
@@ -91,10 +105,75 @@ class TmdbMetadataStore(context: Context) {
         private val MULTI_SPACE_REGEX = Regex("""\s+""")
         private val DIACRITICS_REGEX = Regex("""\p{M}+""")
         private val LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""")
+        private val SEQUEL_PREFIX_TOKENS = setOf(
+            "part", "chapter", "vol", "volume", "book", "act", "episode", "ep"
+        )
+        private val UNCONDITIONAL_NUMERAL_MAP = mapOf(
+            "ii" to "2", "iii" to "3", "iv" to "4", "vi" to "6",
+            "vii" to "7", "viii" to "8", "ix" to "9", "xi" to "11", "xii" to "12",
+            "two" to "2", "three" to "3", "four" to "4", "five" to "5",
+            "six" to "6", "seven" to "7", "eight" to "8", "nine" to "9",
+            "ten" to "10", "eleven" to "11", "twelve" to "12"
+        )
+        private val TV_SXXEXX_REGEX = Regex(
+            """(?:^|[\s._\-\(\[])[sS](\d{1,2})[\s._\-]*[eE](\d{1,3})(?=$|[\s._\-\)\]]|[eE]\d)"""
+        )
+        private val TV_SEASON_EP_REGEX = Regex(
+            """(?:^|[\s._\-\(\[])(?:season|series)[\s._\-]*(\d{1,2})[\s._\-]*(?:episode|ep)[\s._\-]*(\d{1,3})(?=$|[\s._\-\)\]])""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TV_NXNN_REGEX = Regex(
+            """(?:^|[\s._\-\(\[])(\d{1,2})[xX](\d{2,3})(?=$|[\s._\-\)\]])"""
+        )
+        private val TV_BRACKETED_REGEX = Regex("""\[[^\]]*]""")
+        private val TV_PAREN_YEAR_REGEX = Regex("""\(([^)]*)\)""")
+        private val TV_YEAR_TOKEN_REGEX = Regex("""^(19\d\d|20\d\d)$""")
+
+        fun formatEpisodeCode(season: Int, episode: Int): String =
+            String.format(Locale.US, "S%02dE%02d", season, episode)
     }
 
     init {
         loadFromDisk()
+        cleanupStaleCacheFiles()
+    }
+
+    /**
+     * Deletes superseded cache files (v1/v2), temp files, old w500 *_bd.jpg files,
+     * and any unreferenced artwork JPEGs left behind in filesDir.
+     */
+    @Synchronized
+    private fun cleanupStaleCacheFiles() {
+        val parent = cacheFile.parentFile
+        if (parent != null && parent.isDirectory) {
+            listOf("tmdb_cache_v1.json", "tmdb_cache_v2.json", "tmdb_cache_v1.json.tmp", "tmdb_cache_v2.json.tmp", "tmdb_cache_v3.json.tmp")
+                .forEach { name ->
+                    try {
+                        val stale = File(parent, name)
+                        if (stale.exists()) stale.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+        }
+
+        val files = artDir.listFiles() ?: return
+        val hasCurrentCache = cacheFile.exists()
+        val referenced = cache.values
+            .mapNotNull { it.artworkFile.takeIf { f -> f.isNotEmpty() } }
+            .toHashSet()
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            val isTemp = name.endsWith(".tmp")
+            val isLegacyW500 = name.endsWith("_bd.jpg")
+            val isOrphan = hasCurrentCache && name !in referenced
+            if (isTemp || isLegacyW500 || isOrphan) {
+                try {
+                    file.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     fun isConfigured(): Boolean = BuildConfig.TMDB_API_KEY.trim().isNotEmpty()
@@ -173,15 +252,24 @@ class TmdbMetadataStore(context: Context) {
     ): TmdbEntry? {
         if (!isConfigured()) return null
 
+        val tvQuery = parseTvEpisodeQuery(rawFilename)
         val existing = getCached(key)
         val now = System.currentTimeMillis()
         if (existing != null) {
             if (existing.matched) {
                 val artExists = existing.artworkFile.isEmpty() || File(artDir, existing.artworkFile).exists()
                 if (artExists) return existing
-            } else if (!forceRetryUnmatched && (now - existing.checkedAtMs) < RETRY_UNMATCHED_AFTER_MS) {
-                return existing
+            } else {
+                // Retry automatically if a TV episode was previously cached as a movie miss in v3.0.
+                val retryBecauseNowTv = tvQuery != null && existing.mediaType != "tv"
+                if (!forceRetryUnmatched && !retryBecauseNowTv && (now - existing.checkedAtMs) < RETRY_UNMATCHED_AFTER_MS) {
+                    return existing
+                }
             }
+        }
+
+        if (tvQuery != null) {
+            return resolveTvEpisodeAndCache(key, tvQuery, durationMs, existing, now)
         }
 
         val cleanQuery = queryTitle.trim()
@@ -247,6 +335,359 @@ class TmdbMetadataStore(context: Context) {
         )
         putAndSave(key, entry)
         return entry
+    }
+
+    /**
+     * Extracts show title, optional premiere year, season, and episode from common
+     * TV naming patterns (S01E02, 1x02, "Season 1 Episode 2"). Returns null for movies.
+     */
+    fun parseTvEpisodeQuery(rawFilename: String): TvEpisodeQuery? {
+        val base = rawFilename.substringBeforeLast('.', rawFilename).trim()
+        if (base.isEmpty()) return null
+
+        val match = TV_SXXEXX_REGEX.find(base)
+            ?: TV_SEASON_EP_REGEX.find(base)
+            ?: TV_NXNN_REGEX.find(base)
+            ?: return null
+
+        val season = match.groupValues[1].toIntOrNull() ?: return null
+        val episode = match.groupValues[2].toIntOrNull() ?: return null
+        if (season !in 1..50 || episode !in 1..999) return null
+
+        var prefix = base.substring(0, match.range.first).trim()
+        if (prefix.isEmpty()) return null
+
+        prefix = prefix.replace(TV_BRACKETED_REGEX, " ")
+        prefix = prefix.replace(TV_PAREN_YEAR_REGEX) { m ->
+            val inner = m.groupValues[1].trim()
+            if (TV_YEAR_TOKEN_REGEX.matches(inner)) " $inner " else " "
+        }
+        prefix = prefix
+            .replace(Regex("""\s*[-–—]+\s*"""), " ")
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        if (prefix.isEmpty()) return null
+
+        val tokens = prefix.split(' ').filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return null
+
+        var year: Int? = null
+        val titleTokens = if (tokens.size >= 2 && TV_YEAR_TOKEN_REGEX.matches(tokens.last())) {
+            year = tokens.last().toIntOrNull()
+            tokens.dropLast(1)
+        } else {
+            tokens
+        }
+
+        val showTitle = titleTokens.joinToString(" ").trimEnd(' ', '-', '–', '—', ':').trim()
+        if (showTitle.length < 2) return null
+        if (CAMERA_NAME_REGEX.containsMatchIn(showTitle)) return null
+
+        return TvEpisodeQuery(showTitle = showTitle, year = year, season = season, episode = episode)
+    }
+
+    private fun resolveTvEpisodeAndCache(
+        key: String,
+        tvQuery: TvEpisodeQuery,
+        durationMs: Long,
+        existing: TmdbEntry?,
+        now: Long
+    ): TmdbEntry? {
+        val videoDurationMin = if (durationMs > 0L) (durationMs / 60_000.0).toInt() else 0
+
+        val searchResults = searchTvShows(tvQuery.showTitle, tvQuery.year)
+            ?: return existing
+        var candidates = scoreTvCandidates(searchResults, tvQuery.showTitle, tvQuery.year)
+        if (candidates.isEmpty() && tvQuery.year != null) {
+            val retryResults = searchTvShows(tvQuery.showTitle, null) ?: return existing
+            candidates = scoreTvCandidates(retryResults, tvQuery.showTitle, tvQuery.year)
+        }
+        if (candidates.isEmpty()) {
+            val miss = TmdbEntry(false, 0, "", 0, 0, "", false, now, mediaType = "tv")
+            putAndSave(key, miss)
+            return miss
+        }
+
+        // Disambiguate shows with the same name (e.g., The Office UK vs US) by checking
+        // whether SxxExx actually exists and comparing episode runtime if available.
+        var bestCand: Candidate? = null
+        var bestEp: JSONObject? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        var hadTransientFailure = false
+        var checkedAny = false
+
+        val toCheck = candidates.take(4)
+        for (cand in toCheck) {
+            val (epJson, status) = fetchEpisodeDetailsWithStatus(cand.id, tvQuery.season, tvQuery.episode)
+            if (epJson == null) {
+                if (status != 404) {
+                    hadTransientFailure = true
+                } else {
+                    checkedAny = true
+                }
+                continue
+            }
+            checkedAny = true
+
+            val epRuntime = epJson.optInt("runtime", 0)
+            val rtDiff = if (videoDurationMin > 0 && epRuntime > 0) abs(epRuntime - videoDurationMin) else 0
+            if (videoDurationMin > 0 && epRuntime > 0) {
+                val maxAllowed = maxOf(10, (epRuntime * 0.25).toInt())
+                if (rtDiff > maxAllowed) continue
+            }
+
+            val score = (cand.titleScore + cand.yearScore) * 100.0 -
+                rtDiff * 2.5 +
+                minOf(cand.popularity, 100.0) * 0.08
+            if (score > bestScore) {
+                bestScore = score
+                bestCand = cand
+                bestEp = epJson
+            }
+        }
+
+        if (bestCand == null || bestEp == null) {
+            if (hadTransientFailure && !checkedAny) {
+                return existing
+            }
+            val miss = TmdbEntry(false, 0, "", 0, 0, "", false, now, mediaType = "tv")
+            putAndSave(key, miss)
+            return miss
+        }
+
+        val showDetails = fetchTvShowDetails(bestCand.id)
+        val showName = showDetails?.optString("name", bestCand.title)
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?.trim()
+            ?: bestCand.title
+        val epCode = formatEpisodeCode(tvQuery.season, tvQuery.episode)
+        val epTitle = bestEp.optString("name", "")
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?.trim()
+            ?: ""
+
+        val epAirYear = bestEp.optString("air_date", "").take(4).toIntOrNull()
+        val showYear = showDetails?.optString("first_air_date", "")?.take(4)?.toIntOrNull()
+        val year = epAirYear ?: showYear ?: bestCand.year
+
+        val epRuntime = bestEp.optInt("runtime", 0)
+        val fallbackRt = if (epRuntime > 0) epRuntime else {
+            val arr = showDetails?.optJSONArray("episode_run_time")
+            if (arr != null && arr.length() > 0) arr.optInt(0, 0) else 0
+        }
+
+        val genresList = mutableListOf<String>()
+        val genresArr = showDetails?.optJSONArray("genres")
+        if (genresArr != null) {
+            for (i in 0 until minOf(genresArr.length(), 3)) {
+                val g = genresArr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+                if (g.isNotEmpty() && g != "null") genresList.add(g)
+            }
+        }
+
+        val tagline = showDetails?.optString("tagline", "")
+            ?.takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val epOverview = bestEp.optString("overview", "")
+            .takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val showOverview = showDetails?.optString("overview", "")
+            ?.takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val overview = epOverview.ifEmpty { showOverview }
+
+        val epVoteCount = bestEp.optInt("vote_count", 0)
+        val epVoteAvg = bestEp.optDouble("vote_average", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val showVoteAvg = showDetails?.optDouble("vote_average", 0.0)?.takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val voteAvg = if (epVoteCount >= 5 && epVoteAvg > 0.0) epVoteAvg else showVoteAvg.ifZero { epVoteAvg }
+        val voteCnt = maxOf(showDetails?.optInt("vote_count", bestCand.voteCount) ?: bestCand.voteCount, epVoteCount)
+
+        val certification = extractTvCertification(showDetails?.optJSONObject("content_ratings"))
+
+        val creatorsList = mutableListOf<String>()
+        val createdBy = showDetails?.optJSONArray("created_by")
+        if (createdBy != null) {
+            for (i in 0 until minOf(createdBy.length(), 2)) {
+                val name = createdBy.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+                if (name.isNotEmpty() && name != "null") creatorsList.add(name)
+            }
+        }
+        val creator = creatorsList.joinToString(", ")
+
+        val castList = mutableListOf<String>()
+        val castArr = showDetails?.optJSONObject("credits")?.optJSONArray("cast")
+        if (castArr != null) {
+            for (i in 0 until minOf(castArr.length(), 4)) {
+                val name = castArr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+                if (name.isNotEmpty() && name != "null") castList.add(name)
+            }
+        }
+
+        val showBackdrop = showDetails?.optString("backdrop_path", bestCand.backdropPath)
+            ?.takeIf { it.isNotEmpty() && it != "null" } ?: bestCand.backdropPath
+        val showPoster = showDetails?.optString("poster_path", bestCand.posterPath)
+            ?.takeIf { it.isNotEmpty() && it != "null" } ?: bestCand.posterPath
+        val epStill = bestEp.optString("still_path", "").takeIf { it.isNotEmpty() && it != "null" } ?: ""
+
+        val (artworkFile, isBackdrop) = downloadBestTvArtwork(
+            tvId = bestCand.id,
+            season = tvQuery.season,
+            episode = tvQuery.episode,
+            showBackdropPath = showBackdrop,
+            episodeStillPath = epStill,
+            showPosterPath = showPoster
+        )
+
+        val entry = TmdbEntry(
+            matched = true,
+            tmdbId = bestCand.id,
+            displayTitle = "$showName · $epCode",
+            year = year,
+            runtimeMinutes = fallbackRt,
+            artworkFile = artworkFile,
+            isBackdrop = isBackdrop,
+            checkedAtMs = now,
+            voteAverage = voteAvg,
+            voteCount = voteCnt,
+            certification = certification,
+            genres = genresList.joinToString(", "),
+            tagline = tagline,
+            overview = overview,
+            director = creator,
+            cast = castList.joinToString(", "),
+            mediaType = "tv",
+            showName = showName,
+            seasonNumber = tvQuery.season,
+            episodeNumber = tvQuery.episode,
+            episodeTitle = epTitle
+        )
+        putAndSave(key, entry)
+        return entry
+    }
+
+    private fun Double.ifZero(fallback: () -> Double): Double = if (this > 0.0) this else fallback()
+
+    private fun searchTvShows(query: String, year: Int?): JSONArray? {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val yearParam = if (year != null && year in 1900..2035) "&first_air_date_year=$year" else ""
+        val url = "$API_BASE/search/tv?query=$encoded&include_adult=false&language=en-US&page=1$yearParam"
+        val body = httpGetString(url) ?: return null
+        return try {
+            JSONObject(body).optJSONArray("results") ?: JSONArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchTvShowDetails(tvId: Int): JSONObject? {
+        val url = "$API_BASE/tv/$tvId?language=en-US&append_to_response=content_ratings,credits"
+        val body = httpGetString(url) ?: return null
+        return try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchEpisodeDetailsWithStatus(tvId: Int, season: Int, episode: Int): Pair<JSONObject?, Int> {
+        val url = "$API_BASE/tv/$tvId/season/$season/episode/$episode?language=en-US"
+        val (body, code) = httpGetStringWithCode(url)
+        if (body == null) return null to code
+        return try {
+            JSONObject(body) to code
+        } catch (_: Exception) {
+            null to code
+        }
+    }
+
+    private fun scoreTvCandidates(results: JSONArray, queryTitle: String, filenameYear: Int?): List<Candidate> {
+        val normQuery = normalizeForMatch(queryTitle)
+        if (normQuery.isEmpty()) return emptyList()
+        val list = mutableListOf<Candidate>()
+
+        val limit = minOf(results.length(), 10)
+        for (i in 0 until limit) {
+            val obj = results.optJSONObject(i) ?: continue
+            val id = obj.optInt("id", 0)
+            if (id <= 0) continue
+            val title = obj.optString("name", "").trim()
+            val origTitle = obj.optString("original_name", "").trim()
+            if (title.isEmpty() && origTitle.isEmpty()) continue
+
+            val titleScore = maxOf(
+                computeTitleScore(normQuery, normalizeForMatch(title)),
+                computeTitleScore(normQuery, normalizeForMatch(origTitle))
+            )
+            if (titleScore < 0.72) continue
+
+            val firstAir = obj.optString("first_air_date", "")
+            val year = firstAir.take(4).toIntOrNull() ?: 0
+            val yearScore = if (filenameYear != null && year > 0) {
+                when (abs(filenameYear - year)) {
+                    0 -> 0.25
+                    1 -> 0.14
+                    else -> -0.45
+                }
+            } else {
+                0.0
+            }
+
+            list.add(
+                Candidate(
+                    id = id,
+                    title = title.ifEmpty { origTitle },
+                    originalTitle = origTitle,
+                    year = year,
+                    popularity = obj.optDouble("popularity", 0.0),
+                    voteCount = obj.optInt("vote_count", 0),
+                    titleScore = titleScore,
+                    yearScore = yearScore,
+                    backdropPath = obj.optString("backdrop_path", "").takeIf { it != "null" } ?: "",
+                    posterPath = obj.optString("poster_path", "").takeIf { it != "null" } ?: ""
+                )
+            )
+        }
+
+        return list.sortedWith(
+            compareByDescending<Candidate> { it.titleScore + it.yearScore }
+                .thenByDescending { it.popularity }
+        ).take(5)
+    }
+
+    private fun extractTvCertification(contentRatings: JSONObject?): String {
+        val results = contentRatings?.optJSONArray("results") ?: return ""
+        var fallback = ""
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val iso = item.optString("iso_3166_1", "")
+            val rating = item.optString("rating", "").trim()
+            if (rating.isNotEmpty() && rating != "null") {
+                if (iso == "US") return rating
+                if (fallback.isEmpty()) fallback = rating
+            }
+        }
+        return fallback
+    }
+
+    private fun downloadBestTvArtwork(
+        tvId: Int,
+        season: Int,
+        episode: Int,
+        showBackdropPath: String,
+        episodeStillPath: String,
+        showPosterPath: String
+    ): Pair<String, Boolean> {
+        val candidates = mutableListOf<Triple<String, String, Boolean>>()
+        // Prefix with "tv_" so IDs can never collide with movies sharing the same TMDB integer ID.
+        if (showBackdropPath.isNotEmpty()) {
+            candidates.add(Triple("$IMG_BACKDROP_BASE$showBackdropPath", "tv_${tvId}_bd1280.jpg", true))
+        }
+        if (episodeStillPath.isNotEmpty()) {
+            candidates.add(Triple("$IMG_STILL_BASE$episodeStillPath", "tv_${tvId}_s${season}e${episode}_st.jpg", true))
+        }
+        if (showPosterPath.isNotEmpty()) {
+            candidates.add(Triple("$IMG_POSTER_BASE$showPosterPath", "tv_${tvId}_ps.jpg", false))
+        }
+        return downloadFirstValidArtwork(candidates)
     }
 
     private fun searchMovies(query: String, year: Int?): JSONArray? {
@@ -505,6 +946,10 @@ class TmdbMetadataStore(context: Context) {
         if (posterPath.isNotEmpty()) {
             candidates.add(Triple("$IMG_POSTER_BASE$posterPath", "${movieId}_ps.jpg", false))
         }
+        return downloadFirstValidArtwork(candidates)
+    }
+
+    private fun downloadFirstValidArtwork(candidates: List<Triple<String, String, Boolean>>): Pair<String, Boolean> {
         for ((url, filename, isBackdrop) in candidates) {
             val target = File(artDir, filename)
             if (target.exists() && target.length() > 0L) return filename to isBackdrop
@@ -558,23 +1003,42 @@ class TmdbMetadataStore(context: Context) {
     private fun normalizeForMatch(raw: String): String {
         if (raw.isBlank()) return ""
         val nfd = Normalizer.normalize(raw, Normalizer.Form.NFD)
-        return nfd
+        val cleaned = nfd
             .replace(DIACRITICS_REGEX, "")
             .lowercase(Locale.US)
             .replace("&", " and ")
             .replace(NON_ALNUM_REGEX, " ")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
+        if (cleaned.isEmpty()) return ""
+
+        // Normalize sequel numerals (II/Two -> 2, III/Three -> 3, etc.) without touching "I, Robot".
+        val tokens = cleaned.split(' ')
+        val normalized = ArrayList<String>(tokens.size)
+        for (idx in tokens.indices) {
+            val tok = tokens[idx]
+            val prev = if (idx > 0) tokens[idx - 1] else ""
+            val mapped = when {
+                UNCONDITIONAL_NUMERAL_MAP.containsKey(tok) -> UNCONDITIONAL_NUMERAL_MAP[tok]!!
+                (tok == "i" || tok == "one") && prev in SEQUEL_PREFIX_TOKENS -> "1"
+                (tok == "v" || tok == "x") && prev in SEQUEL_PREFIX_TOKENS -> if (tok == "v") "5" else "10"
+                else -> tok
+            }
+            normalized.add(mapped)
+        }
+        return normalized.joinToString(" ")
     }
 
-    private fun httpGetString(urlString: String): String? {
-        val conn = openTmdbConnection(urlString) ?: return null
+    private fun httpGetString(urlString: String): String? = httpGetStringWithCode(urlString).first
+
+    private fun httpGetStringWithCode(urlString: String): Pair<String?, Int> {
+        val conn = openTmdbConnection(urlString) ?: return null to -1
         return try {
             val code = conn.responseCode
-            if (code !in 200..299) return null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (code !in 200..299) return null to code
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } to code
         } catch (_: Exception) {
-            null
+            null to -1
         } finally {
             conn.disconnect()
         }
@@ -684,7 +1148,12 @@ class TmdbMetadataStore(context: Context) {
                     tagline = obj.optString("tagline", ""),
                     overview = obj.optString("overview", ""),
                     director = obj.optString("director", ""),
-                    cast = obj.optString("cast", "")
+                    cast = obj.optString("cast", ""),
+                    mediaType = obj.optString("mediaType", "movie").ifEmpty { "movie" },
+                    showName = obj.optString("showName", ""),
+                    seasonNumber = obj.optInt("seasonNumber", 0),
+                    episodeNumber = obj.optInt("episodeNumber", 0),
+                    episodeTitle = obj.optString("episodeTitle", "")
                 )
             }
         } catch (_: Exception) {
@@ -715,6 +1184,11 @@ class TmdbMetadataStore(context: Context) {
                         put("overview", v.overview)
                         put("director", v.director)
                         put("cast", v.cast)
+                        put("mediaType", v.mediaType)
+                        put("showName", v.showName)
+                        put("seasonNumber", v.seasonNumber)
+                        put("episodeNumber", v.episodeNumber)
+                        put("episodeTitle", v.episodeTitle)
                     }
                 )
             }

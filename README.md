@@ -1,6 +1,12 @@
-# Movies TV app v3.5
+# Movies TV app v3.6
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.6 changes (episode labels, redesigned picker, hero cleanup)
+
+- **No redundant episode titles:** Generic/placeholder TMDB episode names (like `"Episode 4"`, `"S02E04"`, `"TBA"`, or `"Untitled"`) are now filtered out so you never see `"Season 2, Episode 4 · Episode 4"` in the hero, Info modal, Episodes picker, or Delete dialog.
+- **Redesigned Episodes picker:** Wider TV-grade overlay with the show backdrop, overlaid title/rating/season summary, optional season headers for multi-season shows, crisp 16:9 episode thumbnails (`S1 E1` badge + gold `▶` focus cue), episode synopsis, consistent `SUB` badges and `57m` runtime format, and clickable episode rows so there's no noisy wall of repeated `Play` buttons. Closing `Info` opened from `Episodes` returns you straight back to the picker.
+- **Cleaner stacked TV show hero:** Hidden the misleading `Ends [time]` clock and ambiguous single-episode `SUB` badge on stacked multi-episode show hero cards (individual episodes show their own `SUB` badges and `Ends [time]` when opened directly).
 
 ## v3.5 changes (show stacking, always A–Z, last-played memory)
 - **Always sorted A–Z:** Removed the Sort A–Z / Sort Recent toggle button from the top bar; movies and shows always sort alphabetically (ignoring leading "The / A / An", with episodes ordered Season → Episode).

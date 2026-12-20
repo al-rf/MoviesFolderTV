@@ -130,13 +130,40 @@ class TmdbMetadataStore(context: Context) {
         private val TV_PAREN_YEAR_REGEX = Regex("""\(([^)]*)\)""")
         private val TV_YEAR_TOKEN_REGEX = Regex("""^(19\d\d|20\d\d)$""")
 
+        private val GENERIC_EPISODE_TITLE_REGEX = Regex(
+            """^(?:episode|ep\.?)(?:\s*#?\s*\d+)?$|^e\d+$|^s\d+\s*e\d+$|^\d+x\d+$|^season\s+\d+[\s,._-]*episode\s+\d+$|^(?:tba|tbd|to\s+be\s+announced|untitled(?:\s+episode)?)$""",
+            RegexOption.IGNORE_CASE
+        )
+
         fun formatEpisodeCode(season: Int, episode: Int): String =
             String.format(Locale.US, "S%02dE%02d", season, episode)
+
+        /**
+         * Drops redundant/placeholder TMDB episode titles such as "Episode 4",
+         * "S02E04", "Season 2, Episode 4", "TBA", or "Untitled".
+         */
+        fun cleanEpisodeTitle(season: Int, episode: Int, rawTitle: String): String {
+            val trimmed = rawTitle.trim()
+            if (trimmed.isEmpty()) return ""
+            if (GENERIC_EPISODE_TITLE_REGEX.matches(trimmed)) return ""
+            if (season > 0 && episode > 0) {
+                val lower = trimmed.lowercase(Locale.US)
+                if (lower == "season $season, episode $episode" ||
+                    lower == "season $season episode $episode" ||
+                    lower == "episode $episode" ||
+                    lower == formatEpisodeCode(season, episode).lowercase(Locale.US) ||
+                    lower == "${season}x$episode"
+                ) {
+                    return ""
+                }
+            }
+            return trimmed
+        }
 
         fun formatEpisodeLabel(season: Int, episode: Int, episodeTitle: String = ""): String {
             if (season <= 0 || episode <= 0) return episodeTitle.trim()
             val base = "Season $season, Episode $episode"
-            val clean = episodeTitle.trim()
+            val clean = cleanEpisodeTitle(season, episode, episodeTitle)
             return if (clean.isNotEmpty()) "$base  ·  $clean" else base
         }
     }
@@ -500,10 +527,11 @@ class TmdbMetadataStore(context: Context) {
             ?.takeIf { it.isNotBlank() && it != "null" }
             ?.trim()
             ?: bestCand.title
-        val epTitle = bestEp.optString("name", "")
-            .takeIf { it.isNotBlank() && it != "null" }
-            ?.trim()
-            ?: ""
+        val epTitle = cleanEpisodeTitle(
+            tvQuery.season,
+            tvQuery.episode,
+            bestEp.optString("name", "").takeIf { it.isNotBlank() && it != "null" } ?: ""
+        )
 
         val epAirYear = bestEp.optString("air_date", "").take(4).toIntOrNull()
         val showYear = showDetails?.optString("first_air_date", "")?.take(4)?.toIntOrNull()

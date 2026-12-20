@@ -1,4 +1,20 @@
-# Wiesflix (Movies TV app) v3.9
+# Wiesflix (Movies TV app) v4.0
+
+Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.0 changes (TCL playback fix, full-screen backdrop, cleaner scrolling, Continue Watching & Auto-Play Next)
+- **Fixed TCL player `"Unable to get the media resource file"` regression on every file:** Restored direct canonical `file://` URIs first for TCL's built-in player (`com.tcl.ui_mediaCenter` / `com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`) with `EXTRA_STREAM`, normalized video MIME type, and resume position extras. Also added an **Open with…** fallback button inside the Info dialog (uses `content://` when available).
+- **Full-screen backdrop:** Removed the opaque animated header background so the top bar floats transparently over the movie artwork, softened the top scrim gradient, and added crisp text shadows on the **Wiesflix** title, subtitle, and storage meter labels without hiding any information.
+- **Fixed scrolling overlaps:** Enabled strict clipping on the foreground, vertical shelves viewport, shelf blocks, and horizontal row scrollers, disabled overscroll glow artifacts, and vertically centered cards inside taller padded rows (`dp(212)` inside `dp(252)`) so `1.07×` D-pad zoom never collides with shelf headers or the hero stage.
+- **Better TMDB recognition (`MATCHER_VERSION = 3`):**
+  - Fixed `splitTitleAndYear()` for titles containing a 4-digit year (e.g., `Blade Runner 2049 (2017)`, `2001 A Space Odyssey 1968`).
+  - Expanded release/streaming/edition tag stripping (`amzn`, `nf`, `dsnp`, `hmax`, `atvp`, `hulu`, `imax`, `hdr10plus`, `special edition`, `ultimate edition`, `final cut`, `uncut`, `redux`, dot-separated audio tags, etc.).
+  - Passes parent/grandparent folder names into TMDB matching (`Show Name/Season 1/S01E01.mkv`).
+  - Added extended/director's cut runtime tolerance and subtitle/colon prefix matching.
+- **Continue Watching / Watch from Beginning:** Tracks approximate elapsed session time in `SharedPreferences` (since TCL's external player does not return exact playback timestamps), renders a subtle gold progress bar on partially watched cards, and prompts **Continue / From beginning / Mark watched** when reopening.
+- **Auto-Play Next Episode:** Automatically offers an 8-second **Up Next** countdown dialog (`Play Now` / `Cancel`) when returning from a completed TV episode, with an **Auto-play next: On/Off** toggle in the Episodes picker footer.
+
+## Previous v3.9 changes
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
 

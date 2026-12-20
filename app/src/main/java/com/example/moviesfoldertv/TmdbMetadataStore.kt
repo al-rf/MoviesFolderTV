@@ -101,7 +101,7 @@ class TmdbMetadataStore(context: Context) {
         private const val READ_TIMEOUT_MS = 6_000
         private const val RETRY_UNMATCHED_AFTER_MS = 24L * 60L * 60L * 1000L
         private const val MIN_FEATURE_DURATION_MIN = 35
-        const val MATCHER_VERSION = 2
+        const val MATCHER_VERSION = 3
         private val CAMERA_NAME_REGEX = Regex(
             """^(vid|mov|img|dsc|mvi|pxl|wp|screenshot|screen[_-]?recording)[_-]?\d""",
             RegexOption.IGNORE_CASE
@@ -111,6 +111,7 @@ class TmdbMetadataStore(context: Context) {
         private val MULTI_SPACE_REGEX = Regex("""\s+""")
         private val DIACRITICS_REGEX = Regex("""\p{M}+""")
         private val LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""")
+        private val EXTENDED_CUT_REGEX = Regex("""\b(extended|director'?s?[-_. ]?cut|unrated|special[-_. ]?edition|ultimate[-_. ]?edition|uncut|redux|final[-_. ]?cut|imax)\b""", RegexOption.IGNORE_CASE)
         private val SEQUEL_PREFIX_TOKENS = setOf(
             "part", "chapter", "vol", "volume", "book", "act", "episode", "ep"
         )
@@ -319,11 +320,13 @@ class TmdbMetadataStore(context: Context) {
         queryTitle: String,
         filenameYear: Int?,
         durationMs: Long,
-        forceRetryUnmatched: Boolean
+        forceRetryUnmatched: Boolean,
+        parentDirName: String = "",
+        grandParentDirName: String = ""
     ): TmdbEntry? {
         if (!isConfigured()) return null
 
-        val tvQuery = parseTvEpisodeQuery(rawFilename)
+        val tvQuery = parseTvEpisodeQuery(rawFilename, parentDirName, grandParentDirName)
         val existing = getCached(key)
         val now = System.currentTimeMillis()
         if (existing != null) {
@@ -394,7 +397,7 @@ class TmdbMetadataStore(context: Context) {
         }
 
         // Step 2: Disambiguate & verify against actual video runtime (critical without year!)
-        val (winner, hadTransientFailure) = pickBestMatch(candidates, filenameYear, videoDurationMin)
+        val (winner, hadTransientFailure) = pickBestMatch(candidates, filenameYear, videoDurationMin, rawFilename)
         if (winner == null) {
             if (hadTransientFailure) {
                 return existing // Do not cache transient /movie/{id} network failures
@@ -437,7 +440,11 @@ class TmdbMetadataStore(context: Context) {
      * Extracts show title, optional premiere year, season, and episode from common
      * TV naming patterns (S01E02, 1x02, "Season 1 Episode 2"). Returns null for movies.
      */
-    fun parseTvEpisodeQuery(rawFilename: String): TvEpisodeQuery? {
+    fun parseTvEpisodeQuery(
+        rawFilename: String,
+        parentDirName: String = "",
+        grandParentDirName: String = ""
+    ): TvEpisodeQuery? {
         val base = rawFilename.substringBeforeLast('.', rawFilename).trim()
         if (base.isEmpty()) return null
 
@@ -453,6 +460,10 @@ class TmdbMetadataStore(context: Context) {
         val endEpisode = rawEndEp?.takeIf { it > episode && it <= episode + 4 && it <= 999 }
 
         var prefix = base.substring(0, match.range.first).trim()
+        if (prefix.isEmpty()) {
+            // Fall back to parent/grandparent folder name (e.g. Movies/Breaking Bad/Season 1/S01E01.mkv)
+            prefix = inferShowFromFolders(parentDirName, grandParentDirName)
+        }
         if (prefix.isEmpty()) return null
 
         prefix = prefix.replace(TV_BRACKETED_REGEX, " ")
@@ -484,6 +495,20 @@ class TmdbMetadataStore(context: Context) {
         if (CAMERA_NAME_REGEX.containsMatchIn(showTitle)) return null
 
         return TvEpisodeQuery(showTitle = showTitle, year = year, season = season, episode = episode, endEpisode = endEpisode)
+    }
+
+    private fun inferShowFromFolders(parentDirName: String, grandParentDirName: String): String {
+        val seasonFolderRegex = Regex("""^(season|series|s|staffel|saison)[\s._-]*\d+$""", RegexOption.IGNORE_CASE)
+        val skipNames = setOf("movies", "tv", "tv shows", "shows", "series", "videos", "downloads", "media", "subs", "subtitles", "sdcard", "emulated", "storage", "0")
+        val usbUuidRegex = Regex("""^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$""")
+        for (candidate in listOf(parentDirName.trim(), grandParentDirName.trim())) {
+            if (candidate.isEmpty()) continue
+            if (candidate.lowercase(Locale.US) in skipNames) continue
+            if (seasonFolderRegex.matches(candidate)) continue
+            if (usbUuidRegex.matches(candidate)) continue
+            return candidate
+        }
+        return ""
     }
 
     private fun resolveTvEpisodeAndCache(
@@ -970,8 +995,10 @@ class TmdbMetadataStore(context: Context) {
     private fun pickBestMatch(
         candidates: List<Candidate>,
         filenameYear: Int?,
-        videoDurationMin: Int
+        videoDurationMin: Int,
+        rawFilename: String = ""
     ): Pair<DetailedCandidate?, Boolean> {
+        val isExtendedOrSpecial = EXTENDED_CUT_REGEX.containsMatchIn(rawFilename)
         // Short clips (< 35 min) are almost never theatrical movies unless year + title match closely.
         if (videoDurationMin in 1 until MIN_FEATURE_DURATION_MIN) {
             if (filenameYear == null) return null to false
@@ -999,8 +1026,14 @@ class TmdbMetadataStore(context: Context) {
                 val rt = details.optInt("runtime", 0)
                 if (rt <= 0) continue
                 val diff = abs(rt - videoDurationMin)
-                val tolerance = maxOf(6, (rt * 0.06).toInt())
-                if (diff <= tolerance) {
+                val yearClose = filenameYear != null && cand.year > 0 && abs(cand.year - filenameYear) <= 1
+                val baseTolerance = when {
+                    isExtendedOrSpecial && videoDurationMin > rt -> maxOf(25, (rt * 0.32).toInt(), 55)
+                    yearClose && cand.titleScore >= 0.94 -> maxOf(18, (rt * 0.25).toInt())
+                    cand.titleScore >= 0.96 -> maxOf(12, (rt * 0.14).toInt())
+                    else -> maxOf(8, (rt * 0.08).toInt())
+                }
+                if (diff <= baseTolerance) {
                     verified.add(buildDetailedCandidate(cand, details, rt, diff))
                 }
             }
@@ -1187,12 +1220,21 @@ class TmdbMetadataStore(context: Context) {
         val union = qTokens.union(cTokens).size.toDouble()
         val jaccard = intersection / union
 
-        // Small boost only when all query words are contained in a slightly longer subtitle-style title
-        return if (qTokens.size >= 2 && intersection == qTokens.size.toDouble() && cTokens.size <= qTokens.size + 2) {
-            maxOf(jaccard, 0.80)
-        } else {
-            jaccard
+        // Boost when all query words appear in a subtitle-style candidate title
+        if (qTokens.size >= 2 && intersection == qTokens.size.toDouble() && cTokens.size <= qTokens.size + 3) {
+            return maxOf(jaccard, 0.82)
         }
+        // Prefix match handles dropped subtitles ("Borat", "Birds of Prey", "Dr. Strangelove")
+        if (qStripped.length >= 4 && cStripped.startsWith("$qStripped ")) {
+            val qWordCount = qStripped.split(' ').size
+            if (qWordCount >= 2 || qStripped.length >= 5) {
+                return maxOf(jaccard, 0.86)
+            }
+        }
+        if (cStripped.length >= 5 && qStripped.startsWith("$cStripped ") && cTokens.size >= 2) {
+            return maxOf(jaccard, 0.80)
+        }
+        return jaccard
     }
 
     private fun buildFallbackSearchQuery(query: String): String? {

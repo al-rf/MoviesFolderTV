@@ -1,6 +1,21 @@
-# Wiesflix (Movies TV app) v4.1
+# Wiesflix (Movies TV app) v4.3
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.3 changes (Cleaner hero metadata & auto-hiding Refresh button)
+- **Cleaner Hero metadata (year + runtime + resolution):** Removed file size and file type from the Hero bar and added the release year there instead (e.g. `1998 · 1h 35m · 1080p` for movies/episodes, `2007 · 18 episodes · 1080p` for TV shows).
+- **File size & file type moved to the Info card:** The subtle footer inside each title’s Info dialog now displays filename, file size, file type (e.g. `MKV`, `AVI`, `MP4`), and storage source.
+- **Auto-hide Refresh button with the storage bars:** The top-right **Refresh** button now fades out alongside the storage meters while browsing and smoothly fades back in when navigating up to the top header (remains visible when the library is empty or awaiting permission).
+
+## Previous v4.2 changes
+
+## v4.2 changes (Bottom category bar, autoplay removed, AVI playback fix & hero/episode runtimes)
+- **Bottom category tabs (`Movies` · `TV Shows` · `Other`):** Moved category navigation out from between the hero and cards into a clean bottom bar with a subtle top hairline divider, muted item counts, and a crisp `2dp` gold active indicator bar. Pressing **UP** from any card now jumps straight to **Play / Info / Episodes / Delete**; pressing **DOWN** drops directly to the bottom tabs to switch categories.
+- **Removed all autoplay functionality:** Removed **Auto-play next episode**, the Up Next countdown dialog, elapsed-time session tracking on resume, and the Episodes dialog toggle. Episodes simply play when selected.
+- **Added `.avi` playback support:** Added `divx`/`xvid` scanning alongside `avi` and upgraded TCL built-in player launching to try ordered MIME candidates (`video/avi`, `video/x-msvideo`, `video/msvideo`, `video/divx`, primary MIME, `video/*`) on `com.tcl.ui_mediaCenter` (with a MediaStore URI retry on the exact same TCL activity if needed — no external player chooser).
+- **Moved movie runtime to Hero info & ensured TV episode length shows:** Removed the duration corner badge from Movie and Other poster cards and moved runtime into the Hero metadata line (including short sub-minute clips). In the **Episodes** dialog, missing episode durations are now probed asynchronously via `MediaMetadataRetriever` so episode length always appears right below the episode title.
+
+## Previous v4.1 changes
 
 ## v4.1 changes (Category tab navigation, auto-hide storage bars, TCL raw file:// fix, TV season title matching & black thumbnail replacement)
 - **Removed Continue Watching / Watch from Beginning & progress bars:** Clicking any video plays immediately in TCL’s built-in media player with no resume dialog or watched-proportion bar. (TV **Auto-play next episode** with its On/Off toggle in the Episodes picker remains intact.)

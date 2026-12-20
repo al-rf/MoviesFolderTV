@@ -44,9 +44,9 @@ import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -88,10 +88,16 @@ class MainActivity : Activity() {
         val ambientColor: Int
     )
 
-    private data class RowNav(
-        val playCard: View,
-        val infoBtn: TextView,
-        val deleteBtn: TextView
+    private data class PosterCardRef(
+        val item: VideoItem,
+        val cardView: FrameLayout,
+        val artWrap: FrameLayout,
+        val thumb: ImageView,
+        val previewThumb: ImageView,
+        val borderView: View,
+        val durationLabel: TextView,
+        val fallbackFooter: LinearLayout,
+        val fallbackTitle: TextView
     )
 
     private data class StorageSnapshot(
@@ -111,9 +117,22 @@ class MainActivity : Activity() {
     private lateinit var ambientBackdropBack: ImageView
     private lateinit var ambientBackdropFront: ImageView
     private lateinit var backdropScrim: View
-    private lateinit var scroll: ScrollView
+    private lateinit var scroll: HorizontalScrollView
     private lateinit var list: LinearLayout
     private lateinit var subtitle: TextView
+    private lateinit var heroSection: LinearLayout
+    private lateinit var heroTitle: TextView
+    private lateinit var heroSubtitle: TextView
+    private lateinit var heroMetaText: TextView
+    private lateinit var heroSubBadge: TextView
+    private lateinit var heroTmdbBadge: TextView
+    private lateinit var heroEndsAt: TextView
+    private lateinit var heroOverview: TextView
+    private lateinit var heroActions: LinearLayout
+    private lateinit var heroPlayBtn: TextView
+    private lateinit var heroInfoBtn: TextView
+    private lateinit var heroDeleteBtn: TextView
+    private lateinit var emptyStateView: LinearLayout
     private lateinit var sortButton: TextView
     private lateinit var refreshButton: TextView
     private lateinit var storageMoviesDot: View
@@ -171,7 +190,8 @@ class MainActivity : Activity() {
     @Volatile
     private var allItems: List<VideoItem> = emptyList()
     private var renderedItems: List<VideoItem> = emptyList()
-    private val renderedRows = mutableListOf<RowNav>()
+    private val renderedRows = mutableListOf<PosterCardRef>()
+    private var selectedIndex: Int = 0
     private var latestStorage: StorageSnapshot = StorageSnapshot(0L, 0L, 0L, 0L, 0L, 0, false)
     private var lastFocusedPath: String? = null
     private var pendingDeleteItem: VideoItem? = null
@@ -308,7 +328,7 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && activeDialog == null && !isPaused && !isFinishing && !isDestroyed) {
-            val rowPath = focusedRowPath
+            val rowPath = focusedRowPath ?: renderedRows.getOrNull(selectedIndex)?.item?.path
             if (rowPath != null) {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_INFO,
@@ -390,19 +410,65 @@ class MainActivity : Activity() {
     }
 
     private fun buildScreen() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = FrameLayout(this).apply {
             setBackgroundColor(BASE_BG_COLOR)
         }
+        contentFrame = root
 
-        // Pinned opaque single-horizon top bar (never shows scrolled content behind it)
+        // Full-bleed background layers behind header, hero stage, and poster shelf.
+        ambientGlowBack = View(this).apply { alpha = 1f }
+        ambientGlowFront = View(this).apply { alpha = 0f }
+        root.addView(ambientGlowBack, FrameLayout.LayoutParams(-1, -1))
+        root.addView(ambientGlowFront, FrameLayout.LayoutParams(-1, -1))
+
+        ambientBackdropBack = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        ambientBackdropFront = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        root.addView(ambientBackdropBack, FrameLayout.LayoutParams(-1, -1))
+        root.addView(ambientBackdropFront, FrameLayout.LayoutParams(-1, -1))
+
+        // Directional scrim: darker on left (hero text) & bottom (poster shelf), open on upper right.
+        backdropScrim = View(this).apply {
+            val horizScrim = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(
+                    0xEA0B0B0D.toInt(),
+                    0xB80B0B0D.toInt(),
+                    0x400B0B0D.toInt()
+                )
+            )
+            val vertScrim = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    0xB30B0B0D.toInt(),
+                    0x260B0B0D.toInt(),
+                    0xEB0B0B0D.toInt()
+                )
+            )
+            background = LayerDrawable(arrayOf(horizScrim, vertScrim))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        root.addView(backdropScrim, FrameLayout.LayoutParams(-1, -1))
+
+        val foreground = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        // Slim floating top bar (icon + title + storage meter + Sort + Refresh)
         header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(48), dp(24), dp(48), dp(16))
-            setBackgroundColor(BASE_BG_COLOR)
-            clipChildren = false
-            clipToPadding = false
+            setPadding(dp(44), dp(22), dp(44), dp(10))
+            setBackgroundColor(Color.TRANSPARENT)
         }
 
         val iconFrame = FrameLayout(this).apply {
@@ -414,77 +480,69 @@ class MainActivity : Activity() {
             clipToOutline = true
         }
         val iconView = ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
+            setImageResource(R.drawable.app_icon_art)
             scaleType = ImageView.ScaleType.CENTER_CROP
             contentDescription = "Movies app icon"
         }
         iconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
-        header.addView(iconFrame, LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(14) })
+        header.addView(iconFrame, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) })
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         val titleText = TextView(this).apply {
             text = "Movies"
-            textSize = 24f
+            textSize = 21f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFFAFAFA.toInt())
         }
         subtitle = TextView(this).apply {
             text = "Scanning /sdcard/Movies…"
-            textSize = 13f
-            setTextColor(0xFF71717A.toInt())
+            textSize = 12f
+            setTextColor(0xFFA1A1AA.toInt())
             setPadding(0, dp(1), 0, 0)
         }
         titleCol.addView(titleText)
         titleCol.addView(subtitle)
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
 
-        // Intuitive color-coded inline storage widget
+        // Compact 3-color storage widget
         val storageWidget = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, dp(22), 0)
+            setPadding(0, 0, dp(20), 0)
         }
         val storageLabelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-
-        storageMoviesDot = View(this).apply {
-            background = dotDrawable(ACCENT_GOLD)
-        }
+        storageMoviesDot = View(this).apply { background = dotDrawable(ACCENT_GOLD) }
         storageMoviesText = TextView(this).apply {
             text = "Movies —"
-            textSize = 11.5f
+            textSize = 11f
             maxLines = 1
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFDE68A.toInt())
         }
-
-        val otherDot = View(this).apply {
-            background = dotDrawable(COLOR_OTHER_BLUE)
-        }
+        val otherDot = View(this).apply { background = dotDrawable(COLOR_OTHER_BLUE) }
         storageOtherText = TextView(this).apply {
             text = "Other —"
-            textSize = 11.5f
+            textSize = 11f
             maxLines = 1
             setTextColor(0xFF93C5FD.toInt())
         }
-
         storageFreeText = TextView(this).apply {
             text = ""
-            textSize = 11.5f
+            textSize = 11f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFE4E4E7.toInt())
             gravity = Gravity.END
         }
-
-        storageLabelRow.addView(storageMoviesDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
-        storageLabelRow.addView(storageMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
-        storageLabelRow.addView(otherDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
-        storageLabelRow.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
+        storageLabelRow.addView(storageMoviesDot, LinearLayout.LayoutParams(dp(6), dp(6)).apply { rightMargin = dp(4) })
+        storageLabelRow.addView(storageMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(9) })
+        storageLabelRow.addView(otherDot, LinearLayout.LayoutParams(dp(6), dp(6)).apply { rightMargin = dp(4) })
+        storageLabelRow.addView(storageOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(9) })
         storageLabelRow.addView(storageFreeText, LinearLayout.LayoutParams(0, -2, 1f))
         storageWidget.addView(storageLabelRow, LinearLayout.LayoutParams(-1, -2))
 
@@ -493,7 +551,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(3).toFloat()
-                setColor(0xFF202026.toInt())
+                setColor(0x66202026)
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -508,96 +566,211 @@ class MainActivity : Activity() {
         segmentedTrack.addView(storageMoviesSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
-        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(6) })
+        storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(5) })
+        header.addView(storageWidget, LinearLayout.LayoutParams(dp(344), -2))
 
-        header.addView(storageWidget, LinearLayout.LayoutParams(dp(362), -2))
-
-        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY) {
+        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
             toggleSortMode()
         }.apply {
             id = View.generateViewId()
-            minWidth = dp(126)
+            minWidth = dp(122)
             maxLines = 1
         }
-        header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
+        header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(40)).apply { rightMargin = dp(10) })
 
-        refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
+        refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
             scanAndRefresh(preserveFocus = false)
         }.apply {
             id = View.generateViewId()
         }
-        header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(42)))
+        header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(40)))
 
         sortButton.nextFocusRightId = refreshButton.id
         sortButton.nextFocusLeftId = sortButton.id
         refreshButton.nextFocusLeftId = sortButton.id
         refreshButton.nextFocusRightId = refreshButton.id
+        foreground.addView(header, LinearLayout.LayoutParams(-1, -2))
 
-        root.addView(header, LinearLayout.LayoutParams(-1, -2))
-
-        val divider = View(this).apply { setBackgroundColor(0xFF1E1E24.toInt()) }
-        root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
-
-        list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(44), dp(14), dp(44), dp(28))
+        // Hero Stage (middle-left over wide-open landscape backdrop)
+        val heroHost = FrameLayout(this).apply {
+            setPadding(dp(44), dp(8), dp(44), dp(4))
             clipChildren = false
             clipToPadding = false
         }
-        contentFrame = FrameLayout(this).apply {
-            setBackgroundColor(BASE_BG_COLOR)
-        }
-        ambientGlowBack = View(this).apply { alpha = 1f }
-        ambientGlowFront = View(this).apply { alpha = 0f }
-        contentFrame.addView(ambientGlowBack, FrameLayout.LayoutParams(-1, -1))
-        contentFrame.addView(ambientGlowFront, FrameLayout.LayoutParams(-1, -1))
 
-        ambientBackdropBack = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
+        heroSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            clipChildren = false
+            clipToPadding = false
+        }
+        heroTitle = TextView(this).apply {
+            textSize = 33f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFFAFAFA.toInt())
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setShadowLayer(12f, 0f, 3f, 0xCC000000.toInt())
+        }
+        heroSubtitle = TextView(this).apply {
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFDE68A.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+            setShadowLayer(8f, 0f, 2f, 0xAA000000.toInt())
+        }
+
+        val heroMetaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(9), 0, 0)
+        }
+        heroMetaText = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(0xFFE4E4E7.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        heroSubBadge = TextView(this).apply {
+            text = "SUB"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ACCENT_GOLD)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setColor(0xCC231D10.toInt())
+            }
+            visibility = View.GONE
+        }
+        heroTmdbBadge = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ACCENT_GOLD)
+            visibility = View.GONE
+        }
+        heroEndsAt = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFDE68A.toInt())
             alpha = 0f
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            maxLines = 1
         }
-        ambientBackdropFront = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0f
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        contentFrame.addView(ambientBackdropBack, FrameLayout.LayoutParams(-1, -1))
-        contentFrame.addView(ambientBackdropFront, FrameLayout.LayoutParams(-1, -1))
+        heroMetaRow.addView(heroMetaText, LinearLayout.LayoutParams(-2, -2))
+        heroMetaRow.addView(heroSubBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
+        heroMetaRow.addView(heroTmdbBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(12) })
+        heroMetaRow.addView(heroEndsAt, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(14) })
 
-        backdropScrim = View(this).apply {
-            val horizScrim = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(
-                    0xDF0B0B0D.toInt(),
-                    0xC60B0B0D.toInt(),
-                    0x7A0B0B0D.toInt()
-                )
-            )
-            val vertScrim = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    0xA60B0B0D.toInt(),
-                    0x380B0B0D.toInt(),
-                    0xCF0B0B0D.toInt()
-                )
-            )
-            background = LayerDrawable(arrayOf(horizScrim, vertScrim))
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        heroOverview = TextView(this).apply {
+            textSize = 13.5f
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setTextColor(0xFFD4D4D8.toInt())
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+            setShadowLayer(8f, 0f, 2f, 0xAA000000.toInt())
         }
-        contentFrame.addView(backdropScrim, FrameLayout.LayoutParams(-1, -1))
 
-        scroll = ScrollView(this).apply {
-            isFillViewport = false
-            isVerticalScrollBarEnabled = false
+        heroActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(4))
+            clipChildren = false
+            clipToPadding = false
+        }
+        heroPlayBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
+            val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
+            openInTclPlayer(item)
+        }.apply {
+            id = View.generateViewId()
+            minWidth = dp(112)
+        }
+        heroInfoBtn = makeActionButton("Info", role = ButtonRole.SECONDARY, clearBgOnFocus = false) {
+            val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
+            val metaNow = videoMetaCache[cacheKey(item)]
+            val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
+            val entryNow = lookupTmdbEntry(item, durNow)
+            if (entryNow != null && entryNow.matched) {
+                showMovieInfoDialog(item, entryNow, durNow, metaNow?.hasSubtitles == true)
+            }
+        }.apply {
+            id = View.generateViewId()
+            minWidth = dp(86)
+            visibility = View.GONE
+        }
+        heroDeleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE, clearBgOnFocus = false) {
+            val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
+            confirmDelete(item)
+        }.apply {
+            id = View.generateViewId()
+            minWidth = dp(92)
+        }
+        heroActions.addView(heroPlayBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
+        heroActions.addView(heroInfoBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
+        heroActions.addView(heroDeleteBtn, LinearLayout.LayoutParams(-2, dp(42)))
+
+        heroSection.addView(heroTitle)
+        heroSection.addView(heroSubtitle)
+        heroSection.addView(heroMetaRow)
+        heroSection.addView(heroOverview)
+        heroSection.addView(heroActions)
+
+        val heroWidthPx = (resources.displayMetrics.widthPixels * 0.62f).toInt().coerceAtLeast(dp(500))
+        heroHost.addView(heroSection, FrameLayout.LayoutParams(heroWidthPx, -2, Gravity.BOTTOM or Gravity.START))
+
+        emptyStateView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(32), dp(36), dp(32), dp(36))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(0xB8111115.toInt())
+                setStroke(dp(1), 0xFF25252E.toInt())
+            }
+        }
+        emptyStateView.addView(TextView(this).apply {
+            text = "No videos in /sdcard/Movies"
+            textSize = 18f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFAFAFA.toInt())
+            gravity = Gravity.CENTER
+        })
+        emptyStateView.addView(TextView(this).apply {
+            text = "Copy video files into the Movies folder and press Refresh."
+            textSize = 14f
+            setTextColor(0xFFA1A1AA.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        })
+        heroHost.addView(emptyStateView, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+
+        foreground.addView(heroHost, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // Bottom 2:3 Portrait Poster Shelf (with matching-height cards for unmatched videos)
+        list = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(44), dp(12), dp(44), dp(22))
+            clipChildren = false
+            clipToPadding = false
+        }
+        scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             setBackgroundColor(Color.TRANSPARENT)
-            clipChildren = true
-            clipToPadding = true
+            clipChildren = false
+            clipToPadding = false
             addView(list)
         }
-        contentFrame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
-        root.addView(contentFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+        foreground.addView(scroll, LinearLayout.LayoutParams(-1, dp(236)))
 
+        root.addView(foreground, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         refreshButton.post { refreshButton.requestFocus() }
     }
@@ -644,14 +817,17 @@ class MainActivity : Activity() {
 
     private fun isTmdbMatched(item: VideoItem, durationMs: Long): Boolean {
         val entry = lookupTmdbEntry(item, durationMs)
-        return entry != null && entry.matched && entry.artworkFile.isNotEmpty()
+        return entry != null && entry.matched && (entry.posterFile.isNotEmpty() || entry.artworkFile.isNotEmpty())
     }
 
     private fun preferredBaseBitmap(item: VideoItem, durationMs: Long): Bitmap? {
         val entry = lookupTmdbEntry(item, durationMs)
-        if (entry != null && entry.matched && entry.artworkFile.isNotEmpty()) {
-            val art = tmdbArtCache.get(entry.artworkFile)
-            if (art != null && !art.isRecycled) return art
+        if (entry != null && entry.matched) {
+            val key = entry.posterFile.ifEmpty { entry.artworkFile }
+            if (key.isNotEmpty()) {
+                val art = tmdbArtCache.get(key)
+                if (art != null && !art.isRecycled) return art
+            }
         }
         val local = thumbnailCache.get(cacheKey(item))
         return if (local != null && !local.isRecycled) local else null
@@ -664,9 +840,15 @@ class MainActivity : Activity() {
     }
 
     private fun sortItems(items: List<VideoItem>): List<VideoItem> {
+        fun entryFor(item: VideoItem): TmdbMetadataStore.TmdbEntry? {
+            val dur = if (item.durationMs > 0L) item.durationMs else videoMetaCache[cacheKey(item)]?.durationMs ?: 0L
+            return lookupTmdbEntry(item, dur)
+        }
         return when (sortMode) {
             SortMode.ALPHABETIC -> items.sortedWith(
                 compareBy<VideoItem> { sortKeyFor(it) }
+                    .thenBy { entryFor(it)?.seasonNumber ?: 0 }
+                    .thenBy { entryFor(it)?.episodeNumber ?: 0 }
                     .thenBy { displayTitleFor(it).lowercase(Locale.US) }
             )
             SortMode.RECENT -> items.sortedWith(
@@ -747,24 +929,29 @@ class MainActivity : Activity() {
         view.elevation = if (focused) dp(focusedElevationDp).toFloat() else 0f
     }
 
-    private fun ensureVisibleWithMargin(row: View) {
-        row.post {
+    private fun ensureVisibleWithMargin(card: View) {
+        card.post {
             if (isFinishing || isDestroyed) return@post
-            val scrollTop = scroll.scrollY
-            val scrollHeight = scroll.height
-            if (scrollHeight <= 0) return@post
-            val margin = dp(28)
-            val rowTop = row.top
-            val rowBottom = row.bottom
-            if (rowTop - margin < scrollTop) {
-                scroll.smoothScrollTo(0, (rowTop - margin).coerceAtLeast(0))
-            } else if (rowBottom + margin > scrollTop + scrollHeight) {
-                scroll.smoothScrollTo(0, (rowBottom + margin - scrollHeight).coerceAtLeast(0))
+            val scrollLeft = scroll.scrollX
+            val scrollWidth = scroll.width
+            if (scrollWidth <= 0) return@post
+            val margin = dp(48)
+            val cardLeft = card.left
+            val cardRight = card.right
+            if (cardLeft - margin < scrollLeft) {
+                scroll.smoothScrollTo((cardLeft - margin).coerceAtLeast(0), 0)
+            } else if (cardRight + margin > scrollLeft + scrollWidth) {
+                scroll.smoothScrollTo((cardRight + margin - scrollWidth).coerceAtLeast(0), 0)
             }
         }
     }
 
-    private fun makeActionButton(label: String, role: ButtonRole, action: () -> Unit): TextView {
+    private fun makeActionButton(
+        label: String,
+        role: ButtonRole,
+        clearBgOnFocus: Boolean = true,
+        action: () -> Unit
+    ): TextView {
         return TextView(this).apply {
             text = label
             textSize = 13.5f
@@ -782,7 +969,7 @@ class MainActivity : Activity() {
                     v.setTextColor(buttonTextColor(focused = focused, role = role))
                 }
                 animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
-                if (focused && role == ButtonRole.PRIMARY) {
+                if (focused && clearBgOnFocus && role == ButtonRole.PRIMARY) {
                     stopHoverPreview()
                     clearFocusedEndTime()
                     focusedRowPath = null
@@ -1851,7 +2038,7 @@ class MainActivity : Activity() {
         storage: StorageSnapshot,
         generation: Int,
         preserveFocus: Boolean,
-        focusHeader: Boolean
+        focusHeader: Boolean = false
     ) {
         stopHoverPreview()
         clearFocusedEndTime()
@@ -1862,63 +2049,56 @@ class MainActivity : Activity() {
         renderedRows.clear()
 
         if (items.isEmpty()) {
+            selectedIndex = 0
             focusedRowPath = null
+            heroSection.visibility = View.GONE
+            emptyStateView.visibility = View.VISIBLE
+            scroll.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
             scheduleBackdropFor(null, 0L)
-            val emptyCard = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(32), dp(48), dp(32), dp(48))
-                background = rowBackground(focused = false)
-            }
-            emptyCard.addView(TextView(this).apply {
-                text = "No videos in /sdcard/Movies"
-                textSize = 18f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(0xFFFAFAFA.toInt())
-                gravity = Gravity.CENTER
-            })
-            emptyCard.addView(TextView(this).apply {
-                text = "Copy video files into the Movies folder and press Refresh."
-                textSize = 14f
-                setTextColor(0xFF71717A.toInt())
-                gravity = Gravity.CENTER
-                setPadding(0, dp(6), 0, 0)
-            })
-            list.addView(emptyCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
             sortButton.nextFocusDownId = View.NO_ID
             refreshButton.nextFocusDownId = View.NO_ID
             refreshButton.requestFocus()
             return
         }
 
+        heroSection.visibility = View.VISIBLE
+        emptyStateView.visibility = View.GONE
+        scroll.visibility = View.VISIBLE
+
         val retryTmdb = forceTmdbRetry
         forceTmdbRetry = false
 
         items.forEachIndexed { index, item ->
-            val (rowView, nav) = createVideoRow(item, index, items, generation, retryTmdb)
-            renderedRows.add(nav)
-            list.addView(rowView, LinearLayout.LayoutParams(-1, -2))
-        }
-
-        rebuildRowFocusChain()
-        val playCards = renderedRows.map { it.playCard }
-
-        if (focusHeader) {
-            sortButton.post {
-                if (!isFinishing && !isDestroyed) {
-                    sortButton.requestFocus()
-                }
+            val ref = createPosterCard(item, index, generation, retryTmdb)
+            renderedRows.add(ref)
+            val lp = LinearLayout.LayoutParams(
+                ref.cardView.layoutParams.width,
+                dp(198)
+            ).apply {
+                if (index < items.lastIndex) rightMargin = dp(16)
             }
-            return
+            list.addView(ref.cardView, lp)
         }
 
         val targetPath = if (preserveFocus) lastFocusedPath else null
         val matchIndex = if (targetPath != null) items.indexOfFirst { it.path == targetPath } else -1
-        val focusView = if (matchIndex >= 0) playCards[matchIndex] else playCards.first()
+        selectedIndex = if (matchIndex >= 0) matchIndex else 0
+        selectItem(selectedIndex, forceBackdrop = true)
+        rebuildRowFocusChain()
+
+        if (focusHeader) {
+            sortButton.post {
+                if (!isFinishing && !isDestroyed) sortButton.requestFocus()
+            }
+            return
+        }
+
+        val focusView = renderedRows[selectedIndex].cardView
         focusView.post {
             if (!isFinishing && !isDestroyed) {
                 focusView.requestFocus()
+                ensureVisibleWithMargin(focusView)
             }
         }
     }
@@ -1926,18 +2106,12 @@ class MainActivity : Activity() {
     private fun buildTypographicMeta(item: VideoItem, widthPx: Int, heightPx: Int): String {
         val parts = mutableListOf(formatBytes(item.sizeBytes))
         val resLabel = formatResolution(widthPx, heightPx)
-        if (resLabel != null) {
-            parts.add(resLabel)
-        }
+        if (resLabel != null) parts.add(resLabel)
         val ext = item.name.substringAfterLast('.', "").uppercase(Locale.US)
-        if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) {
-            parts.add(ext)
-        }
+        if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) parts.add(ext)
         if (sortMode == SortMode.RECENT) {
             val rel = formatRelativeDate(item.modifiedMs)
-            if (rel.isNotEmpty()) {
-                parts.add(rel)
-            }
+            if (rel.isNotEmpty()) parts.add(rel)
         }
         return parts.joinToString("   ·   ")
     }
@@ -1969,56 +2143,109 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun selectItem(index: Int, forceBackdrop: Boolean = false) {
+        val ref = renderedRows.getOrNull(index) ?: return
+        selectedIndex = index
+        val item = ref.item
+        lastFocusedPath = item.path
+        focusedRowPath = item.path
+        updateHeroFor(item)
+        val meta = videoMetaCache[cacheKey(item)]
+        val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
+        if (forceBackdrop) {
+            currentBackdropFile = null
+        }
+        scheduleBackdropFor(item, dur)
+        val ambient = meta?.ambientColor ?: 0
+        if (ambient != 0) {
+            scheduleAmbientColor(ambient)
+        } else {
+            scheduleAmbientColor(0)
+        }
+        setFocusedEndTime(item.path, heroEndsAt, dur)
+        rebuildRowFocusChain()
+    }
+
+    private fun updateHeroFor(item: VideoItem) {
+        val meta = videoMetaCache[cacheKey(item)]
+        val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
+        val wPx = if (item.widthPx > 0) item.widthPx else meta?.widthPx ?: 0
+        val hPx = if (item.heightPx > 0) item.heightPx else meta?.heightPx ?: 0
+        val entry = lookupTmdbEntry(item, dur)
+        val isMatched = entry != null && entry.matched
+
+        heroTitle.text = if (isMatched && entry!!.displayTitle.isNotEmpty()) {
+            entry.displayTitle
+        } else {
+            item.cleanTitle
+        }
+
+        val (subText, subIsEpisode) = subtitleTextFor(item, entry)
+        if (subText.isNotEmpty()) {
+            heroSubtitle.text = subText
+            heroSubtitle.setTextColor(if (subIsEpisode) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
+            heroSubtitle.ellipsize = if (subIsEpisode) TextUtils.TruncateAt.END else TextUtils.TruncateAt.MIDDLE
+            heroSubtitle.visibility = View.VISIBLE
+        } else {
+            heroSubtitle.visibility = View.GONE
+        }
+
+        heroMetaText.text = buildTypographicMeta(item, wPx, hPx)
+        heroSubBadge.visibility = if (meta?.hasSubtitles == true) View.VISIBLE else View.GONE
+        val cue = formatTmdbCue(entry)
+        if (cue.isNotEmpty()) {
+            heroTmdbBadge.text = cue
+            heroTmdbBadge.visibility = View.VISIBLE
+        } else {
+            heroTmdbBadge.visibility = View.GONE
+        }
+
+        val overview = if (isMatched) entry!!.overview.trim() else ""
+        if (overview.isNotEmpty()) {
+            heroOverview.text = overview
+            heroOverview.visibility = View.VISIBLE
+        } else {
+            heroOverview.visibility = View.GONE
+        }
+
+        heroInfoBtn.visibility = if (isMatched) View.VISIBLE else View.GONE
+    }
+
     private fun rebuildRowFocusChain() {
         if (renderedRows.isEmpty()) {
             sortButton.nextFocusDownId = View.NO_ID
             refreshButton.nextFocusDownId = View.NO_ID
             return
         }
-        val firstRow = renderedRows.first()
-        sortButton.nextFocusDownId = firstRow.playCard.id
-        refreshButton.nextFocusDownId = if (firstRow.infoBtn.visibility == View.VISIBLE) {
-            firstRow.infoBtn.id
-        } else {
-            firstRow.deleteBtn.id
+        val activeCard = renderedRows.getOrNull(selectedIndex)?.cardView ?: renderedRows.first().cardView
+        val hasInfo = heroInfoBtn.visibility == View.VISIBLE
+
+        sortButton.nextFocusDownId = heroPlayBtn.id
+        refreshButton.nextFocusDownId = heroDeleteBtn.id
+
+        heroPlayBtn.nextFocusLeftId = heroPlayBtn.id
+        heroPlayBtn.nextFocusRightId = if (hasInfo) heroInfoBtn.id else heroDeleteBtn.id
+        heroPlayBtn.nextFocusUpId = sortButton.id
+        heroPlayBtn.nextFocusDownId = activeCard.id
+
+        if (hasInfo) {
+            heroInfoBtn.nextFocusLeftId = heroPlayBtn.id
+            heroInfoBtn.nextFocusRightId = heroDeleteBtn.id
+            heroInfoBtn.nextFocusUpId = sortButton.id
+            heroInfoBtn.nextFocusDownId = activeCard.id
         }
 
+        heroDeleteBtn.nextFocusLeftId = if (hasInfo) heroInfoBtn.id else heroPlayBtn.id
+        heroDeleteBtn.nextFocusRightId = heroDeleteBtn.id
+        heroDeleteBtn.nextFocusUpId = refreshButton.id
+        heroDeleteBtn.nextFocusDownId = activeCard.id
+
         for (i in renderedRows.indices) {
-            val row = renderedRows[i]
-            val card = row.playCard
-            val info = row.infoBtn
-            val del = row.deleteBtn
-            val hasInfo = info.visibility == View.VISIBLE
-
-            val upRightTarget = if (i == 0) {
-                refreshButton.id
-            } else {
-                val prev = renderedRows[i - 1]
-                if (prev.infoBtn.visibility == View.VISIBLE) prev.infoBtn.id else prev.deleteBtn.id
-            }
-            val downRightTarget = if (i == renderedRows.lastIndex) {
-                if (hasInfo) info.id else del.id
-            } else {
-                val next = renderedRows[i + 1]
-                if (next.infoBtn.visibility == View.VISIBLE) next.infoBtn.id else next.deleteBtn.id
-            }
-
-            card.nextFocusLeftId = card.id
-            card.nextFocusRightId = if (hasInfo) info.id else del.id
-            card.nextFocusUpId = if (i == 0) sortButton.id else renderedRows[i - 1].playCard.id
-            card.nextFocusDownId = if (i == renderedRows.lastIndex) card.id else renderedRows[i + 1].playCard.id
-
-            if (hasInfo) {
-                info.nextFocusLeftId = card.id
-                info.nextFocusRightId = del.id
-                info.nextFocusUpId = upRightTarget
-                info.nextFocusDownId = downRightTarget
-            }
-
-            del.nextFocusLeftId = if (hasInfo) info.id else card.id
-            del.nextFocusRightId = del.id
-            del.nextFocusUpId = if (i == 0) refreshButton.id else renderedRows[i - 1].deleteBtn.id
-            del.nextFocusDownId = if (i == renderedRows.lastIndex) del.id else renderedRows[i + 1].deleteBtn.id
+            val card = renderedRows[i].cardView
+            card.nextFocusUpId = heroPlayBtn.id
+            card.nextFocusDownId = card.id
+            card.nextFocusLeftId = if (i == 0) card.id else renderedRows[i - 1].cardView.id
+            card.nextFocusRightId = if (i == renderedRows.lastIndex) card.id else renderedRows[i + 1].cardView.id
         }
     }
 
@@ -2031,11 +2258,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun subtitleTextFor(item: VideoItem, entry: TmdbMetadataStore.TmdbEntry?): Pair<String, TextUtils.TruncateAt> {
-        return if (entry != null && entry.matched && entry.mediaType == "tv" && entry.episodeTitle.isNotEmpty()) {
-            entry.episodeTitle to TextUtils.TruncateAt.END
+    private fun subtitleTextFor(item: VideoItem, entry: TmdbMetadataStore.TmdbEntry?): Pair<String, Boolean> {
+        return if (entry != null && entry.matched && entry.mediaType == "tv") {
+            val epLabel = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle)
+            epLabel to true
+        } else if (entry != null && entry.matched) {
+            "" to false
         } else {
-            item.name to TextUtils.TruncateAt.MIDDLE
+            item.name to false
         }
     }
 
@@ -2051,299 +2281,190 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun createVideoRow(
+    private fun createPosterCard(
         item: VideoItem,
         index: Int,
-        allItems: List<VideoItem>,
         generation: Int,
         forceTmdb: Boolean
-    ): Pair<View, RowNav> {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(5), 0, dp(5))
-            clipChildren = false
-            clipToPadding = false
-        }
+    ): PosterCardRef {
+        val cachedMeta = videoMetaCache[cacheKey(item)]
+        val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
+        val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
+        val hasPosterMode = cachedTmdb != null && cachedTmdb.matched && cachedTmdb.posterFile.isNotEmpty()
+        val cardWidth = if (hasPosterMode) dp(132) else dp(224)
 
-        val thumbBorderView = View(this).apply {
-            background = thumbBorderDrawable(focused = false)
-        }
-
-        val thumbBox = FrameLayout(this).apply {
+        val card = FrameLayout(this).apply {
+            id = View.generateViewId()
+            layoutParams = LinearLayout.LayoutParams(cardWidth, dp(198))
+            isFocusable = true
+            isFocusableInTouchMode = true
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(9).toFloat()
-                setColor(0xFF18181C.toInt())
+                cornerRadius = dp(10).toFloat()
+                setColor(0xD9141418.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(9).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
                 }
             }
             clipToOutline = true
         }
 
-        // Clean dark placeholder until video frame fades in (no play glyph).
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val artWrap = FrameLayout(this).apply {
+            setBackgroundColor(0xFF18181C.toInt())
+        }
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Thumbnail for ${item.name}"
+            contentDescription = "Artwork for ${item.cleanTitle}"
         }
-        thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
-
-        // Secondary layer for smooth multi-frame hover previews.
         val previewThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             alpha = 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        thumbBox.addView(previewThumb, FrameLayout.LayoutParams(-1, -1))
-
-        val cachedMeta = videoMetaCache[cacheKey(item)]
-        val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
-        val effectiveW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
-        val effectiveH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
-        val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
-        val initialDisplayTitle = if (cachedTmdb != null && cachedTmdb.matched && cachedTmdb.displayTitle.isNotEmpty()) {
-            cachedTmdb.displayTitle
-        } else {
-            item.cleanTitle
-        }
-
-        val endsAtLabel = TextView(this).apply {
-            textSize = 12.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFFDE68A.toInt())
-            alpha = 0f
-            maxLines = 1
-        }
-
-        val playCard = LinearLayout(this).apply {
-            id = View.generateViewId()
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(10), dp(18), dp(10))
-            isFocusable = true
-            isFocusableInTouchMode = true
-            background = rowBackground(focused = false)
-            clipChildren = false
-            clipToPadding = false
-            setOnFocusChangeListener { v, focused ->
-                v.background = rowBackground(focused = focused)
-                thumbBorderView.background = thumbBorderDrawable(focused = focused)
-                animateFocus(v, focused, targetScale = 1.012f, focusedElevationDp = 8)
-                if (focused) {
-                    lastFocusedPath = item.path
-                    focusedRowPath = item.path
-                    ensureVisibleWithMargin(row)
-                    val metaNow = videoMetaCache[cacheKey(item)]
-                    val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                    setFocusedEndTime(item.path, endsAtLabel, durNow)
-                    scheduleAmbientColor(metaNow?.ambientColor ?: 0)
-                    scheduleBackdropFor(item, durNow)
-                    scheduleHoverPreview(item, thumb, previewThumb, durNow)
-                } else {
-                    endsAtLabel.animate().cancel()
-                    endsAtLabel.animate().alpha(0f).setDuration(120L).start()
-                    if (focusedCardPath == item.path) {
-                        clearFocusedEndTime()
-                    }
-                    if (activePreviewThumb === previewThumb) {
-                        stopHoverPreview()
-                    }
-                }
-            }
-            setOnClickListener { openInTclPlayer(item) }
-        }
-
         val durationLabel = TextView(this).apply {
-            textSize = 11f
+            val durStr = formatDuration(effectiveDuration)
+            text = durStr
+            textSize = 10.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFF4F4F5.toInt())
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(4).toFloat()
-                setColor(0xCC09090B.toInt())
+                setColor(0xC009090B.toInt())
             }
-            if (effectiveDuration > 0L) {
-                text = formatDuration(effectiveDuration)
-                visibility = View.VISIBLE
-            } else {
-                visibility = View.GONE
+            visibility = if (durStr.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        artWrap.addView(thumb, FrameLayout.LayoutParams(-1, -1))
+        artWrap.addView(previewThumb, FrameLayout.LayoutParams(-1, -1))
+        artWrap.addView(
+            durationLabel,
+            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(7), dp(7))
             }
-        }
-        val badgeParams = FrameLayout.LayoutParams(-2, -2).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            rightMargin = dp(6)
-            bottomMargin = dp(6)
-        }
-        thumbBox.addView(durationLabel, badgeParams)
-        thumbBox.addView(thumbBorderView, FrameLayout.LayoutParams(-1, -1))
-
-        playCard.addView(
-            thumbBox,
-            LinearLayout.LayoutParams(dp(188), dp(106)).apply { rightMargin = dp(20) }
         )
 
-        val infoCol = LinearLayout(this).apply {
+        val fallbackFooter = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), dp(8), dp(11), dp(9))
+            visibility = if (hasPosterMode) View.GONE else View.VISIBLE
         }
-
-        val cleanTitle = TextView(this).apply {
-            text = initialDisplayTitle
-            textSize = 18.5f
+        val fallbackTitle = TextView(this).apply {
+            text = item.cleanTitle
+            textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFAFAFA.toInt())
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(1).toFloat(), 1f)
         }
+        fallbackFooter.addView(fallbackTitle)
 
-        val (initialSubText, initialSubEllipsize) = subtitleTextFor(item, cachedTmdb)
-        val rawFilename = TextView(this).apply {
-            text = initialSubText
-            textSize = 12.5f
-            setTextColor(0xFF71717A.toInt())
-            maxLines = 1
-            ellipsize = initialSubEllipsize
-            setPadding(0, dp(3), 0, 0)
+        if (hasPosterMode) {
+            inner.addView(artWrap, LinearLayout.LayoutParams(-1, -1))
+        } else {
+            inner.addView(artWrap, LinearLayout.LayoutParams(-1, dp(126)))
+            inner.addView(fallbackFooter, LinearLayout.LayoutParams(-1, 0, 1f))
         }
+        card.addView(inner, FrameLayout.LayoutParams(-1, -1))
 
-        val metaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(7), 0, 0)
+        val borderView = View(this).apply {
+            background = thumbBorderDrawable(focused = false)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        card.addView(borderView, FrameLayout.LayoutParams(-1, -1))
 
-        val metaText = TextView(this).apply {
-            text = buildTypographicMeta(item, effectiveW, effectiveH)
-            textSize = 13.5f
-            setTextColor(0xFFD4D4D8.toInt())
-        }
-        metaRow.addView(metaText, LinearLayout.LayoutParams(-2, -2))
+        val ref = PosterCardRef(
+            item = item,
+            cardView = card,
+            artWrap = artWrap,
+            thumb = thumb,
+            previewThumb = previewThumb,
+            borderView = borderView,
+            durationLabel = durationLabel,
+            fallbackFooter = fallbackFooter,
+            fallbackTitle = fallbackTitle
+        )
 
-        val subBadge = TextView(this).apply {
-            text = "SUB"
-            textSize = 10.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(ACCENT_GOLD)
-            setPadding(dp(7), dp(2), dp(7), dp(2))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(4).toFloat()
-                setColor(0xFF231D10.toInt())
-            }
-            visibility = if (cachedMeta?.hasSubtitles == true) View.VISIBLE else View.GONE
-        }
-        metaRow.addView(subBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
-
-        val tmdbCueText = formatTmdbCue(cachedTmdb)
-        val tmdbBadge = TextView(this).apply {
-            text = tmdbCueText
-            textSize = 12.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(ACCENT_GOLD)
-            visibility = if (tmdbCueText.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-        metaRow.addView(tmdbBadge, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(12) })
-        metaRow.addView(endsAtLabel, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(14) })
-
-        infoCol.addView(cleanTitle)
-        infoCol.addView(rawFilename)
-        infoCol.addView(metaRow)
-        playCard.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f))
-
-        row.addView(playCard, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
-
-        val infoBtn = makeActionButton("Info", role = ButtonRole.SECONDARY) {
-            val metaNow = videoMetaCache[cacheKey(item)]
-            val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-            val entryNow = lookupTmdbEntry(item, durNow)
-            if (entryNow != null && entryNow.matched) {
-                showMovieInfoDialog(item, entryNow, durNow, metaNow?.hasSubtitles == true)
-            }
-        }.apply {
-            id = View.generateViewId()
-            visibility = if (cachedTmdb != null && cachedTmdb.matched) View.VISIBLE else View.GONE
-            setOnFocusChangeListener { v, focused ->
-                v.background = buttonBackground(focused = focused, role = ButtonRole.SECONDARY)
-                if (v is TextView) {
-                    v.setTextColor(buttonTextColor(focused = focused, role = ButtonRole.SECONDARY))
-                }
-                animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
-                if (focused) {
-                    lastFocusedPath = item.path
-                    focusedRowPath = item.path
-                    ensureVisibleWithMargin(row)
+        card.setOnClickListener { openInTclPlayer(item) }
+        card.setOnFocusChangeListener { v, focused ->
+            borderView.background = thumbBorderDrawable(focused = focused)
+            animateFocus(v, focused, targetScale = 1.07f, focusedElevationDp = 12)
+            if (focused) {
+                selectItem(index)
+                ensureVisibleWithMargin(card)
+                val metaNow = videoMetaCache[cacheKey(item)]
+                val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
+                if (!isTmdbMatched(item, durNow)) {
+                    scheduleHoverPreview(item, thumb, previewThumb, durNow)
+                } else {
                     stopHoverPreview()
-                    clearFocusedEndTime()
-                    val metaNow = videoMetaCache[cacheKey(item)]
-                    val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                    scheduleAmbientColor(metaNow?.ambientColor ?: 0)
-                    scheduleBackdropFor(item, durNow)
                 }
+            } else {
+                if (activePreviewThumb === previewThumb) stopHoverPreview()
             }
         }
-        row.addView(infoBtn, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(8) })
 
-        val deleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
-            val nextNeighbor = when {
-                index + 1 < allItems.size -> allItems[index + 1].path
-                index - 1 >= 0 -> allItems[index - 1].path
-                else -> null
+        loadThumbnailAndMetaAsync(ref, generation, forceTmdb)
+        return ref
+    }
+
+    private fun applyPosterModeToCard(ref: PosterCardRef, bitmap: Bitmap) {
+        val inner = ref.artWrap.parent as? LinearLayout ?: return
+        val wasPoster = ref.fallbackFooter.visibility == View.GONE
+        if (!wasPoster) {
+            ref.fallbackFooter.visibility = View.GONE
+            ref.artWrap.layoutParams = LinearLayout.LayoutParams(-1, -1)
+            val lp = ref.cardView.layoutParams as? LinearLayout.LayoutParams
+            if (lp != null && lp.width != dp(132)) {
+                lp.width = dp(132)
+                ref.cardView.layoutParams = lp
             }
-            confirmDelete(item, nextNeighbor)
-        }.apply {
-            id = View.generateViewId()
-            setOnFocusChangeListener { v, focused ->
-                v.background = buttonBackground(focused = focused, role = ButtonRole.DESTRUCTIVE)
-                if (v is TextView) {
-                    v.setTextColor(buttonTextColor(focused = focused, role = ButtonRole.DESTRUCTIVE))
-                }
-                animateFocus(v, focused, targetScale = 1.04f, focusedElevationDp = 6)
-                if (focused) {
-                    lastFocusedPath = item.path
-                    focusedRowPath = item.path
-                    ensureVisibleWithMargin(row)
-                    stopHoverPreview()
-                    clearFocusedEndTime()
-                    val metaNow = videoMetaCache[cacheKey(item)]
-                    val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                    scheduleAmbientColor(metaNow?.ambientColor ?: 0)
-                    scheduleBackdropFor(item, durNow)
-                }
-            }
+            inner.requestLayout()
         }
-        row.addView(deleteBtn, LinearLayout.LayoutParams(-2, dp(44)))
-
-        loadThumbnailAndMetaAsync(item, thumb, previewThumb, cleanTitle, rawFilename, tmdbBadge, infoBtn, durationLabel, metaText, subBadge, generation, forceTmdb)
-        return row to RowNav(playCard, infoBtn, deleteBtn)
+        if (activePreviewThumb === ref.previewThumb) {
+            activeBaseBitmap = bitmap
+            stopHoverPreview()
+        }
+        if (ref.thumb.tag != TAG_TMDB_ART) {
+            ref.thumb.tag = TAG_TMDB_ART
+            ref.thumb.animate().cancel()
+            ref.thumb.alpha = 0.25f
+            ref.thumb.setImageBitmap(bitmap)
+            ref.thumb.animate().alpha(1f).setDuration(220L).start()
+        } else {
+            ref.thumb.setImageBitmap(bitmap)
+            ref.thumb.alpha = 1f
+        }
     }
 
     private fun cacheKey(item: VideoItem): String = "${item.path}:${item.sizeBytes}:${item.modifiedMs}"
 
     private fun loadThumbnailAndMetaAsync(
-        item: VideoItem,
-        thumb: ImageView,
-        previewThumb: ImageView,
-        cleanTitle: TextView,
-        subtitleLabel: TextView,
-        tmdbBadge: TextView,
-        infoBtn: TextView,
-        durationLabel: TextView,
-        metaText: TextView,
-        subBadge: TextView,
+        ref: PosterCardRef,
         generation: Int,
         forceTmdb: Boolean
     ) {
+        val item = ref.item
         val key = cacheKey(item)
         val cachedBitmap = thumbnailCache.get(key)
         val cachedMeta = videoMetaCache[key]
         val knownDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
         val cachedTmdb = lookupTmdbEntry(item, knownDuration)
-        val cachedTmdbArt = if (cachedTmdb != null && cachedTmdb.matched && cachedTmdb.artworkFile.isNotEmpty()) {
-            tmdbArtCache.get(cachedTmdb.artworkFile)?.takeIf { !it.isRecycled }
+        val posterKey = if (cachedTmdb != null && cachedTmdb.matched) {
+            cachedTmdb.posterFile.ifEmpty { cachedTmdb.artworkFile }
+        } else {
+            ""
+        }
+        val cachedPoster = if (posterKey.isNotEmpty()) {
+            tmdbArtCache.get(posterKey)?.takeIf { !it.isRecycled }
         } else {
             null
         }
@@ -2354,18 +2475,16 @@ class MainActivity : Activity() {
             subtitlesAlreadyChecked &&
             ambientAlreadyExtracted
 
-        if (cachedTmdbArt != null) {
-            thumb.tag = TAG_TMDB_ART
-            thumb.setImageBitmap(cachedTmdbArt)
-            thumb.alpha = 1f
+        if (cachedPoster != null) {
+            applyPosterModeToCard(ref, cachedPoster)
         } else if (cachedBitmap != null && !cachedBitmap.isRecycled) {
-            thumb.tag = null
-            thumb.setImageBitmap(cachedBitmap)
-            thumb.alpha = 1f
+            ref.thumb.tag = null
+            ref.thumb.setImageBitmap(cachedBitmap)
+            ref.thumb.alpha = 1f
         }
 
-        if (hasCompleteMeta && (cachedTmdbArt != null || cachedBitmap != null && !cachedBitmap.isRecycled)) {
-            maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, subtitleLabel, tmdbBadge, infoBtn, knownDuration, generation, forceTmdb)
+        if (hasCompleteMeta && (cachedPoster != null || (cachedBitmap != null && !cachedBitmap.isRecycled))) {
+            maybeResolveTmdbAsync(ref, knownDuration, generation, forceTmdb)
             return
         }
 
@@ -2374,80 +2493,53 @@ class MainActivity : Activity() {
         thumbnailExecutor.execute {
             if (generation != scanGeneration.get() || isFinishing || isDestroyed) return@execute
 
-            var bitmap: Bitmap? = if (cachedBitmap != null && !cachedBitmap.isRecycled) cachedBitmap else null
-            var resolvedDurationMs = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
-            var resolvedW = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
-            var resolvedH = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
-            val resolvedHasSubs = if (subtitlesAlreadyChecked) {
-                cachedMeta?.hasSubtitles == true
-            } else {
-                hasEmbeddedSubtitles(item.path)
+            var bitmap = if (cachedBitmap != null && !cachedBitmap.isRecycled) cachedBitmap else null
+            if (bitmap == null && cachedTmdb?.matched != true) {
+                bitmap = loadVideoThumbnail(item, targetW, targetH)
+                if (bitmap != null) thumbnailCache.put(key, bitmap)
             }
 
-            if (bitmap == null && item.uri != null) {
-                try {
-                    bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        contentResolver.loadThumbnail(item.uri, Size(targetW, targetH), null)
-                    } else {
-                        val videoId = ContentUris.parseId(item.uri)
-                        @Suppress("DEPRECATION")
-                        MediaStore.Video.Thumbnails.getThumbnail(
-                            contentResolver,
-                            videoId,
-                            MediaStore.Video.Thumbnails.MINI_KIND,
-                            null
-                        )
-                    }
-                } catch (_: Exception) {
-                    bitmap = null
-                }
-            }
+            var durationMs = knownDuration
+            var widthPx = if (item.widthPx > 0) item.widthPx else cachedMeta?.widthPx ?: 0
+            var heightPx = if (item.heightPx > 0) item.heightPx else cachedMeta?.heightPx ?: 0
+            var hasSubtitles = cachedMeta?.hasSubtitles ?: false
+            var subtitlesChecked = subtitlesAlreadyChecked
+            var ambientColor = cachedMeta?.ambientColor ?: 0
 
-            if (bitmap == null || resolvedDurationMs <= 0L || resolvedW <= 0 || resolvedH <= 0) {
+            val needsRetriever = durationMs <= 0L || widthPx <= 0 || heightPx <= 0
+            if (needsRetriever) {
                 val retriever = MediaMetadataRetriever()
                 try {
-                    retriever.setDataSource(item.path)
-                    if (resolvedDurationMs <= 0L) {
-                        resolvedDurationMs = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    setRetrieverSource(retriever, item)
+                    if (durationMs <= 0L) {
+                        durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                             ?.toLongOrNull() ?: 0L
                     }
-                    if (resolvedW <= 0) {
-                        resolvedW = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    if (widthPx <= 0 || heightPx <= 0) {
+                        widthPx = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                             ?.toIntOrNull() ?: 0
-                    }
-                    if (resolvedH <= 0) {
-                        resolvedH = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                        heightPx = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                             ?.toIntOrNull() ?: 0
+                        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                            ?.toIntOrNull() ?: 0
+                        if (rotation == 90 || rotation == 270) {
+                            val swap = widthPx
+                            widthPx = heightPx
+                            heightPx = swap
+                        }
                     }
-                    if (bitmap == null) {
-                        val candidates = listOf(5_000L, resolvedDurationMs / 3, 1_000L, 0L)
-                        for (timeMs in candidates.distinct()) {
-                            if (timeMs < 0L || (resolvedDurationMs > 0L && timeMs >= resolvedDurationMs)) continue
-                            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                                retriever.getScaledFrameAtTime(
-                                    timeMs * 1_000L,
-                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                    targetW,
-                                    targetH
-                                )
-                            } else {
-                                val raw = retriever.getFrameAtTime(
-                                    timeMs * 1_000L,
-                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                                scaleDownIfLarge(raw, targetW, targetH)
-                            }
-                            if (frame != null) {
-                                bitmap = frame
-                                break
-                            }
+                    if (bitmap == null && cachedTmdb?.matched != true) {
+                        val frame = if (durationMs > 5000L) {
+                            retriever.getFrameAtTime(2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        } else {
+                            retriever.frameAtTime
+                        }
+                        if (frame != null) {
+                            bitmap = scaleDownIfLarge(frame, targetW, targetH)
+                            if (bitmap != null) thumbnailCache.put(key, bitmap)
                         }
                     }
                 } catch (_: Exception) {
-                    // Leave missing fields unavailable gracefully.
                 } finally {
                     try {
                         retriever.release()
@@ -2456,83 +2548,70 @@ class MainActivity : Activity() {
                 }
             }
 
+            if (!subtitlesChecked) {
+                hasSubtitles = detectSubtitles(item)
+                subtitlesChecked = true
+            }
+            if (ambientColor == 0 && bitmap != null && !bitmap.isRecycled) {
+                ambientColor = extractAmbientColor(bitmap)
+            }
+
+            val updatedMeta = VideoMeta(durationMs, widthPx, heightPx, hasSubtitles, subtitlesChecked, ambientColor)
+            videoMetaCache[key] = updatedMeta
+
             val finalBitmap = bitmap
-            if (finalBitmap != null && !finalBitmap.isRecycled && cachedBitmap == null) {
-                thumbnailCache.put(key, finalBitmap)
-            }
-            val existingAmbient = videoMetaCache[key]?.ambientColor ?: 0
-            val resolvedAmbient = when {
-                existingAmbient != 0 -> existingAmbient
-                finalBitmap != null && !finalBitmap.isRecycled -> extractAmbientColor(finalBitmap)
-                else -> 0
-            }
+            val finalDuration = durationMs
+            val finalAmbient = ambientColor
 
-            videoMetaCache[key] = VideoMeta(
-                durationMs = resolvedDurationMs,
-                widthPx = resolvedW,
-                heightPx = resolvedH,
-                hasSubtitles = resolvedHasSubs,
-                subtitlesChecked = true,
-                ambientColor = resolvedAmbient
-            )
-
-            val finalDuration = resolvedDurationMs
-            val finalW = resolvedW
-            val finalH = resolvedH
-            val finalHasSubs = resolvedHasSubs
-            val finalAmbient = resolvedAmbient
             mainHandler.post {
-                if (generation != scanGeneration.get() || isFinishing || isDestroyed || thumb.parent == null) {
+                if (generation != scanGeneration.get() || isFinishing || isDestroyed || ref.thumb.parent == null) {
                     return@post
                 }
-                if (thumb.tag != TAG_TMDB_ART && cachedBitmap == null && finalBitmap != null && !finalBitmap.isRecycled) {
-                    thumb.alpha = 0f
-                    thumb.setImageBitmap(finalBitmap)
-                    thumb.animate().alpha(1f).setDuration(180L).start()
+                if (finalBitmap != null && !finalBitmap.isRecycled && ref.thumb.tag != TAG_TMDB_ART) {
+                    val wasEmpty = ref.thumb.drawable == null
+                    ref.thumb.setImageBitmap(finalBitmap)
+                    if (wasEmpty) {
+                        ref.thumb.alpha = 0f
+                        ref.thumb.animate().alpha(1f).setDuration(220L).start()
+                    } else {
+                        ref.thumb.alpha = 1f
+                    }
                 }
-                if (finalDuration > 0L && durationLabel.visibility != View.VISIBLE) {
-                    durationLabel.text = formatDuration(finalDuration)
-                    durationLabel.visibility = View.VISIBLE
+                val durStr = formatDuration(finalDuration)
+                if (durStr.isNotEmpty()) {
+                    ref.durationLabel.text = durStr
+                    ref.durationLabel.visibility = View.VISIBLE
                 }
-                val updatedMeta = buildTypographicMeta(item, finalW, finalH)
-                if (metaText.text != updatedMeta) {
-                    metaText.text = updatedMeta
-                }
-                subBadge.visibility = if (finalHasSubs) View.VISIBLE else View.GONE
-                if (focusedCardPath == item.path) {
+                if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
+                    updateHeroFor(item)
                     val durChanged = finalDuration > 0L && focusedCardDurationMs != finalDuration
                     if (durChanged) {
                         focusedCardDurationMs = finalDuration
                         updateFocusedEndTime()
                     }
-                    if (finalAmbient != 0 && thumb.tag != TAG_TMDB_ART) {
+                    if (finalAmbient != 0 && ref.thumb.tag != TAG_TMDB_ART) {
                         scheduleAmbientColor(finalAmbient)
                     }
                     if (durChanged && finalDuration >= MIN_PREVIEW_DURATION_MS &&
-                        activePreviewThumb === previewThumb &&
+                        activePreviewThumb === ref.previewThumb &&
                         hoverPreviewCycleRunnable == null
                     ) {
-                        scheduleHoverPreview(item, thumb, previewThumb, finalDuration)
+                        scheduleHoverPreview(item, ref.thumb, ref.previewThumb, finalDuration)
                     }
                 }
-                maybeResolveTmdbAsync(item, thumb, previewThumb, cleanTitle, subtitleLabel, tmdbBadge, infoBtn, finalDuration, generation, forceTmdb)
+                maybeResolveTmdbAsync(ref, finalDuration, generation, forceTmdb)
             }
         }
     }
 
     private fun maybeResolveTmdbAsync(
-        item: VideoItem,
-        thumb: ImageView,
-        previewThumb: ImageView,
-        cleanTitle: TextView,
-        subtitleLabel: TextView,
-        tmdbBadge: TextView,
-        infoBtn: TextView,
+        ref: PosterCardRef,
         durationMs: Long,
         generation: Int,
         forceRetry: Boolean
     ) {
         if (!::tmdbStore.isInitialized || isFinishing || isDestroyed) return
+        val item = ref.item
         val localKey = cacheKey(item)
         val tmdbKey = tmdbStore.cacheKeyFor(item.name, item.sizeBytes, durationMs)
         if (forceRetry) {
@@ -2540,17 +2619,20 @@ class MainActivity : Activity() {
         }
         val cachedEntry = tmdbStore.getCached(tmdbKey)
             ?: tmdbStore.findCachedForFile(item.name, item.sizeBytes)
+        val cachedPosterKey = cachedEntry?.posterFile?.takeIf { it.isNotEmpty() }
+            ?: cachedEntry?.artworkFile?.takeIf { it.isNotEmpty() }
+            ?: ""
         val needsArtLoad = cachedEntry != null &&
             cachedEntry.matched &&
-            cachedEntry.artworkFile.isNotEmpty() &&
-            tmdbArtCache.get(cachedEntry.artworkFile)?.takeIf { !it.isRecycled } == null
+            cachedPosterKey.isNotEmpty() &&
+            tmdbArtCache.get(cachedPosterKey)?.takeIf { !it.isRecycled } == null
         val needsNetworkLookup = tmdbStore.isConfigured() &&
             (forceRetry || tmdbAttemptedThisSession.add(tmdbKey))
 
         if (!needsArtLoad && !needsNetworkLookup) return
 
-        val targetW = dp(376)
-        val targetH = dp(212)
+        val posterW = dp(264)
+        val posterH = dp(396)
         tmdbExecutor.execute {
             if (generation != scanGeneration.get() || isFinishing || isDestroyed) return@execute
 
@@ -2572,38 +2654,22 @@ class MainActivity : Activity() {
                 return@execute
             }
 
-            var artBitmap = if (entry.artworkFile.isNotEmpty()) {
-                tmdbArtCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
+            // Prefer crisp 2:3 portrait poster for shelf card; fall back to landscape artwork if missing.
+            val hasDedicatedPoster = entry.posterFile.isNotEmpty()
+            val cacheSlotKey = if (hasDedicatedPoster) entry.posterFile else entry.artworkFile
+            var artBitmap = if (cacheSlotKey.isNotEmpty()) {
+                tmdbArtCache.get(cacheSlotKey)?.takeIf { !it.isRecycled }
             } else {
                 null
             }
-            if (artBitmap == null && entry.artworkFile.isNotEmpty()) {
-                if (entry.isBackdrop) {
-                    // Decode w1280 backdrop ONCE (RGB_565) for both background & scaled card thumbnail.
-                    var fullBg = bgBackdropCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
-                    if (fullBg == null) {
-                        val bgW = maxOf(contentFrame.width, dp(960)).coerceAtMost(1280)
-                        val bgH = maxOf(contentFrame.height, dp(540)).coerceAtMost(720)
-                        fullBg = tmdbStore.loadArtworkBitmap(entry, bgW, bgH, Bitmap.Config.RGB_565)
-                        if (fullBg != null && !fullBg.isRecycled) {
-                            bgBackdropCache.put(entry.artworkFile, fullBg)
-                        }
-                    }
-                    if (fullBg != null && !fullBg.isRecycled) {
-                        artBitmap = if (fullBg.width > targetW || fullBg.height > targetH) {
-                            val scale = minOf(targetW.toFloat() / fullBg.width, targetH.toFloat() / fullBg.height)
-                            val dstW = (fullBg.width * scale).toInt().coerceAtLeast(1)
-                            val dstH = (fullBg.height * scale).toInt().coerceAtLeast(1)
-                            Bitmap.createScaledBitmap(fullBg, dstW, dstH, true)
-                        } else {
-                            fullBg
-                        }
-                    }
+            if (artBitmap == null && cacheSlotKey.isNotEmpty()) {
+                artBitmap = if (hasDedicatedPoster) {
+                    tmdbStore.loadPosterBitmap(entry, posterW, posterH)
                 } else {
-                    artBitmap = tmdbStore.loadArtworkBitmap(entry, targetW, targetH)
+                    tmdbStore.loadArtworkBitmap(entry, dp(376), dp(212))
                 }
                 if (artBitmap != null && !artBitmap.isRecycled) {
-                    tmdbArtCache.put(entry.artworkFile, artBitmap)
+                    tmdbArtCache.put(cacheSlotKey, artBitmap)
                 }
             }
 
@@ -2620,46 +2686,26 @@ class MainActivity : Activity() {
 
             val finalArt = artBitmap
             mainHandler.post {
-                if (generation != scanGeneration.get() || isFinishing || isDestroyed || thumb.parent == null) {
+                if (generation != scanGeneration.get() || isFinishing || isDestroyed || ref.thumb.parent == null) {
                     return@post
                 }
-                if (entry.displayTitle.isNotEmpty() && cleanTitle.text.toString() != entry.displayTitle) {
-                    cleanTitle.text = entry.displayTitle
-                }
-                val (subText, subEllipsize) = subtitleTextFor(item, entry)
-                if (subtitleLabel.text.toString() != subText) {
-                    subtitleLabel.ellipsize = subEllipsize
-                    subtitleLabel.text = subText
-                }
                 if (entry.displayTitle.isNotEmpty()) {
-                    thumb.contentDescription = "Artwork for ${entry.displayTitle}"
-                }
-                val cue = formatTmdbCue(entry)
-                if (cue.isNotEmpty()) {
-                    tmdbBadge.text = cue
-                    tmdbBadge.visibility = View.VISIBLE
-                }
-                if (infoBtn.visibility != View.VISIBLE) {
-                    infoBtn.visibility = View.VISIBLE
-                    rebuildRowFocusChain()
+                    ref.thumb.contentDescription = "Artwork for ${entry.displayTitle}"
+                    ref.fallbackTitle.text = entry.displayTitle
                 }
                 if (finalArt != null && !finalArt.isRecycled) {
-                    if (activePreviewThumb === previewThumb) {
-                        activeBaseBitmap = finalArt
-                        stopHoverPreview()
-                    }
-                    if (thumb.tag != TAG_TMDB_ART) {
-                        thumb.tag = TAG_TMDB_ART
-                        thumb.animate().cancel()
-                        thumb.alpha = 0.25f
-                        thumb.setImageBitmap(finalArt)
-                        thumb.animate().alpha(1f).setDuration(220L).start()
+                    if (hasDedicatedPoster) {
+                        applyPosterModeToCard(ref, finalArt)
+                    } else if (ref.thumb.tag != TAG_TMDB_ART) {
+                        ref.thumb.tag = TAG_TMDB_ART
+                        ref.thumb.setImageBitmap(finalArt)
+                        ref.thumb.alpha = 1f
                     }
                 }
-                if (focusedRowPath == item.path) {
-                    if (artAmbient != 0) {
-                        scheduleAmbientColor(artAmbient)
-                    }
+                if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
+                    updateHeroFor(item)
+                    rebuildRowFocusChain()
+                    if (artAmbient != 0) scheduleAmbientColor(artAmbient)
                     if (entry.isBackdrop && entry.artworkFile.isNotEmpty()) {
                         scheduleBackdropFor(item, durationMs)
                     }
@@ -2787,16 +2833,12 @@ class MainActivity : Activity() {
         } else {
             null
         }
-        val heroBitmap = cachedFullHero ?: if (entry.artworkFile.isNotEmpty()) {
-            tmdbArtCache.get(entry.artworkFile)?.takeIf { !it.isRecycled }
-        } else {
-            null
-        }
-        if (heroBitmap != null && entry.isBackdrop) {
+        val heroBitmap = cachedFullHero
+        if (entry.isBackdrop && entry.artworkFile.isNotEmpty()) {
             val heroBox = FrameLayout(this)
             val heroImg = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                setImageBitmap(heroBitmap)
+                if (heroBitmap != null) setImageBitmap(heroBitmap)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             if (cachedFullHero == null && entry.artworkFile.isNotEmpty()) {
@@ -2833,7 +2875,7 @@ class MainActivity : Activity() {
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val topPad = if (heroBitmap != null && entry.isBackdrop) dp(4) else dp(24)
+            val topPad = if (entry.isBackdrop && entry.artworkFile.isNotEmpty()) dp(4) else dp(24)
             setPadding(dp(26), topPad, dp(26), dp(22))
         }
 
@@ -2852,8 +2894,7 @@ class MainActivity : Activity() {
         })
 
         if (isTvEpisode && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
-            val epCode = TmdbMetadataStore.formatEpisodeCode(entry.seasonNumber, entry.episodeNumber)
-            val epLine = if (entry.episodeTitle.isNotEmpty()) "$epCode  ·  ${entry.episodeTitle}" else epCode
+            val epLine = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle)
             body.addView(TextView(this).apply {
                 text = epLine
                 textSize = 14.5f
@@ -3039,11 +3080,13 @@ class MainActivity : Activity() {
         val tmdbForDel = lookupTmdbEntry(item, durForDel)
         val shownTitle = if (tmdbForDel != null && tmdbForDel.matched && tmdbForDel.displayTitle.isNotEmpty()) {
             if (tmdbForDel.mediaType == "tv") {
-                if (tmdbForDel.episodeTitle.isNotEmpty()) {
-                    "${tmdbForDel.displayTitle} — ${tmdbForDel.episodeTitle}"
-                } else {
-                    tmdbForDel.displayTitle
-                }
+                val baseShow = tmdbForDel.showName.ifEmpty { tmdbForDel.displayTitle }
+                val epLabel = TmdbMetadataStore.formatEpisodeLabel(
+                    tmdbForDel.seasonNumber,
+                    tmdbForDel.episodeNumber,
+                    tmdbForDel.episodeTitle
+                )
+                if (epLabel.isNotEmpty()) "$baseShow — $epLabel" else baseShow
             } else if (tmdbForDel.year > 0) {
                 "${tmdbForDel.displayTitle} (${tmdbForDel.year})"
             } else {
@@ -3203,11 +3246,16 @@ class MainActivity : Activity() {
             videoMetaCache.remove(key)
             if (::tmdbStore.isInitialized) {
                 val oldEntry = tmdbStore.findCachedForFile(it.name, it.sizeBytes)
-                if (oldEntry != null && oldEntry.artworkFile.isNotEmpty()) {
-                    bgBackdropCache.remove(oldEntry.artworkFile)
-                    tmdbArtCache.remove(oldEntry.artworkFile)
-                    if (currentBackdropFile == oldEntry.artworkFile) {
-                        scheduleBackdropFor(null, 0L)
+                if (oldEntry != null) {
+                    if (oldEntry.artworkFile.isNotEmpty()) {
+                        bgBackdropCache.remove(oldEntry.artworkFile)
+                        tmdbArtCache.remove(oldEntry.artworkFile)
+                        if (currentBackdropFile == oldEntry.artworkFile) {
+                            scheduleBackdropFor(null, 0L)
+                        }
+                    }
+                    if (oldEntry.posterFile.isNotEmpty()) {
+                        tmdbArtCache.remove(oldEntry.posterFile)
                     }
                 }
                 tmdbStore.removeEntriesForFile(it.name, it.sizeBytes)

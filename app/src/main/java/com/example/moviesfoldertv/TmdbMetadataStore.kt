@@ -43,7 +43,8 @@ class TmdbMetadataStore(context: Context) {
         val showName: String = "",
         val seasonNumber: Int = 0,
         val episodeNumber: Int = 0,
-        val episodeTitle: String = ""
+        val episodeTitle: String = "",
+        val posterFile: String = ""
     )
 
     data class TvEpisodeQuery(
@@ -131,6 +132,13 @@ class TmdbMetadataStore(context: Context) {
 
         fun formatEpisodeCode(season: Int, episode: Int): String =
             String.format(Locale.US, "S%02dE%02d", season, episode)
+
+        fun formatEpisodeLabel(season: Int, episode: Int, episodeTitle: String = ""): String {
+            if (season <= 0 || episode <= 0) return episodeTitle.trim()
+            val base = "Season $season, Episode $episode"
+            val clean = episodeTitle.trim()
+            return if (clean.isNotEmpty()) "$base  ·  $clean" else base
+        }
     }
 
     init {
@@ -158,9 +166,11 @@ class TmdbMetadataStore(context: Context) {
 
         val files = artDir.listFiles() ?: return
         val hasCurrentCache = cacheFile.exists()
-        val referenced = cache.values
-            .mapNotNull { it.artworkFile.takeIf { f -> f.isNotEmpty() } }
-            .toHashSet()
+        val referenced = HashSet<String>()
+        for (entry in cache.values) {
+            if (entry.artworkFile.isNotEmpty()) referenced.add(entry.artworkFile)
+            if (entry.posterFile.isNotEmpty()) referenced.add(entry.posterFile)
+        }
         for (file in files) {
             if (!file.isFile) continue
             val name = file.name
@@ -198,6 +208,18 @@ class TmdbMetadataStore(context: Context) {
         return decodeSampledFile(file, targetW, targetH, config)
     }
 
+    fun loadPosterBitmap(
+        entry: TmdbEntry?,
+        targetW: Int,
+        targetH: Int,
+        config: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
+        if (entry == null || !entry.matched || entry.posterFile.isEmpty()) return null
+        val file = File(artDir, entry.posterFile)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return decodeSampledFile(file, targetW, targetH, config)
+    }
+
     @Synchronized
     fun findCachedForFile(filename: String, sizeBytes: Long): TmdbEntry? {
         val prefix = "${filename.lowercase(Locale.US)}:$sizeBytes:"
@@ -209,6 +231,7 @@ class TmdbMetadataStore(context: Context) {
     fun removeEntry(key: String) {
         val removed = cache.remove(key) ?: return
         deleteArtworkIfUnused(removed.artworkFile)
+        deleteArtworkIfUnused(removed.posterFile)
         saveToDisk()
     }
 
@@ -219,7 +242,9 @@ class TmdbMetadataStore(context: Context) {
         if (keys.isEmpty()) return
         val orphanFiles = mutableSetOf<String>()
         for (k in keys) {
-            cache.remove(k)?.artworkFile?.takeIf { it.isNotEmpty() }?.let { orphanFiles.add(it) }
+            val removed = cache.remove(k) ?: continue
+            if (removed.artworkFile.isNotEmpty()) orphanFiles.add(removed.artworkFile)
+            if (removed.posterFile.isNotEmpty()) orphanFiles.add(removed.posterFile)
         }
         for (art in orphanFiles) {
             deleteArtworkIfUnused(art)
@@ -227,12 +252,12 @@ class TmdbMetadataStore(context: Context) {
         saveToDisk()
     }
 
-    private fun deleteArtworkIfUnused(artworkFile: String) {
-        if (artworkFile.isEmpty()) return
-        val stillUsed = cache.values.any { it.artworkFile == artworkFile }
+    private fun deleteArtworkIfUnused(filename: String) {
+        if (filename.isEmpty()) return
+        val stillUsed = cache.values.any { it.artworkFile == filename || it.posterFile == filename }
         if (!stillUsed) {
             try {
-                File(artDir, artworkFile).delete()
+                File(artDir, filename).delete()
             } catch (_: Exception) {
             }
         }
@@ -258,7 +283,13 @@ class TmdbMetadataStore(context: Context) {
         if (existing != null) {
             if (existing.matched) {
                 val artExists = existing.artworkFile.isEmpty() || File(artDir, existing.artworkFile).exists()
-                if (artExists) return existing
+                val posterExists = existing.posterFile.isNotEmpty() && File(artDir, existing.posterFile).exists()
+                if (artExists && posterExists) return existing
+                // Lightweight poster backfill for v3.0/v3.1 cached items (no re-search, keeps backdrop).
+                if (artExists && !posterExists && existing.tmdbId > 0) {
+                    val backfilled = backfillPoster(key, existing)
+                    if (backfilled != null) return backfilled
+                }
             } else {
                 // Retry automatically if a TV episode was previously cached as a movie miss in v3.0.
                 val retryBecauseNowTv = tvQuery != null && existing.mediaType != "tv"
@@ -309,10 +340,10 @@ class TmdbMetadataStore(context: Context) {
             return miss
         }
 
-        // Step 3: Download full-size 16:9 backdrop (w1280) or poster fallback (w342)
+        // Step 3: Download BOTH 16:9 backdrop (w1280) for background AND 2:3 portrait poster (w342) for shelf card
         val movieId = winner.candidate.id
-        val (artworkFile, isBackdrop) = downloadBestArtwork(movieId, winner.backdropPath, winner.posterPath)
-        // v2.9: keep the headline pure official title (year lives in the Info panel).
+        val (backdropFile, isBackdrop) = downloadMovieBackdrop(movieId, winner.backdropPath)
+        val posterFile = downloadPosterFile("${movieId}_ps342.jpg", winner.posterPath)
         val displayTitle = winner.title.trim()
 
         val entry = TmdbEntry(
@@ -321,8 +352,8 @@ class TmdbMetadataStore(context: Context) {
             displayTitle = displayTitle,
             year = winner.year,
             runtimeMinutes = winner.runtimeMinutes,
-            artworkFile = artworkFile,
-            isBackdrop = isBackdrop,
+            artworkFile = backdropFile.ifEmpty { posterFile },
+            isBackdrop = if (backdropFile.isNotEmpty()) isBackdrop else false,
             checkedAtMs = now,
             voteAverage = winner.voteAverage,
             voteCount = winner.voteCount,
@@ -331,7 +362,8 @@ class TmdbMetadataStore(context: Context) {
             tagline = winner.tagline,
             overview = winner.overview,
             director = winner.director,
-            cast = winner.cast
+            cast = winner.cast,
+            posterFile = posterFile
         )
         putAndSave(key, entry)
         return entry
@@ -462,7 +494,6 @@ class TmdbMetadataStore(context: Context) {
             ?.takeIf { it.isNotBlank() && it != "null" }
             ?.trim()
             ?: bestCand.title
-        val epCode = formatEpisodeCode(tvQuery.season, tvQuery.episode)
         val epTitle = bestEp.optString("name", "")
             .takeIf { it.isNotBlank() && it != "null" }
             ?.trim()
@@ -528,23 +559,24 @@ class TmdbMetadataStore(context: Context) {
             ?.takeIf { it.isNotEmpty() && it != "null" } ?: bestCand.posterPath
         val epStill = bestEp.optString("still_path", "").takeIf { it.isNotEmpty() && it != "null" } ?: ""
 
-        val (artworkFile, isBackdrop) = downloadBestTvArtwork(
+        val (backdropFile, isBackdrop) = downloadTvBackdrop(
             tvId = bestCand.id,
             season = tvQuery.season,
             episode = tvQuery.episode,
             showBackdropPath = showBackdrop,
-            episodeStillPath = epStill,
-            showPosterPath = showPoster
+            episodeStillPath = epStill
         )
+        val posterFile = downloadPosterFile("tv_${bestCand.id}_ps342.jpg", showPoster)
 
+        // v3.2: keep headline pure show name (episode info reads "Season 1, Episode 1 · Title").
         val entry = TmdbEntry(
             matched = true,
             tmdbId = bestCand.id,
-            displayTitle = "$showName · $epCode",
+            displayTitle = showName,
             year = year,
             runtimeMinutes = fallbackRt,
-            artworkFile = artworkFile,
-            isBackdrop = isBackdrop,
+            artworkFile = backdropFile.ifEmpty { posterFile },
+            isBackdrop = if (backdropFile.isNotEmpty()) isBackdrop else false,
             checkedAtMs = now,
             voteAverage = voteAvg,
             voteCount = voteCnt,
@@ -558,7 +590,8 @@ class TmdbMetadataStore(context: Context) {
             showName = showName,
             seasonNumber = tvQuery.season,
             episodeNumber = tvQuery.episode,
-            episodeTitle = epTitle
+            episodeTitle = epTitle,
+            posterFile = posterFile
         )
         putAndSave(key, entry)
         return entry
@@ -668,13 +701,12 @@ class TmdbMetadataStore(context: Context) {
         return fallback
     }
 
-    private fun downloadBestTvArtwork(
+    private fun downloadTvBackdrop(
         tvId: Int,
         season: Int,
         episode: Int,
         showBackdropPath: String,
-        episodeStillPath: String,
-        showPosterPath: String
+        episodeStillPath: String
     ): Pair<String, Boolean> {
         val candidates = mutableListOf<Triple<String, String, Boolean>>()
         // Prefix with "tv_" so IDs can never collide with movies sharing the same TMDB integer ID.
@@ -684,10 +716,38 @@ class TmdbMetadataStore(context: Context) {
         if (episodeStillPath.isNotEmpty()) {
             candidates.add(Triple("$IMG_STILL_BASE$episodeStillPath", "tv_${tvId}_s${season}e${episode}_st.jpg", true))
         }
-        if (showPosterPath.isNotEmpty()) {
-            candidates.add(Triple("$IMG_POSTER_BASE$showPosterPath", "tv_${tvId}_ps.jpg", false))
-        }
         return downloadFirstValidArtwork(candidates)
+    }
+
+    private fun downloadMovieBackdrop(movieId: Int, backdropPath: String): Pair<String, Boolean> {
+        if (backdropPath.isEmpty()) return "" to false
+        return downloadFirstValidArtwork(
+            listOf(Triple("$IMG_BACKDROP_BASE$backdropPath", "${movieId}_bd1280.jpg", true))
+        )
+    }
+
+    private fun downloadPosterFile(filename: String, posterPath: String): String {
+        if (posterPath.isEmpty()) return ""
+        val (saved, _) = downloadFirstValidArtwork(
+            listOf(Triple("$IMG_POSTER_BASE$posterPath", filename, false))
+        )
+        return saved
+    }
+
+    private fun backfillPoster(key: String, existing: TmdbEntry): TmdbEntry? {
+        val isTv = existing.mediaType == "tv"
+        val details = if (isTv) fetchTvShowDetails(existing.tmdbId) else fetchMovieDetails(existing.tmdbId)
+        val posterPath = details?.optString("poster_path", "")?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
+        if (posterPath.isEmpty()) return null
+        val filename = if (isTv) "tv_${existing.tmdbId}_ps342.jpg" else "${existing.tmdbId}_ps342.jpg"
+        val saved = downloadPosterFile(filename, posterPath)
+        if (saved.isEmpty()) return null
+        val updated = existing.copy(
+            posterFile = saved,
+            displayTitle = if (isTv && existing.showName.isNotEmpty()) existing.showName else existing.displayTitle
+        )
+        putAndSave(key, updated)
+        return updated
     }
 
     private fun searchMovies(query: String, year: Int?): JSONArray? {
@@ -938,17 +998,6 @@ class TmdbMetadataStore(context: Context) {
         return fallback
     }
 
-    private fun downloadBestArtwork(movieId: Int, backdropPath: String, posterPath: String): Pair<String, Boolean> {
-        val candidates = mutableListOf<Triple<String, String, Boolean>>()
-        if (backdropPath.isNotEmpty()) {
-            candidates.add(Triple("$IMG_BACKDROP_BASE$backdropPath", "${movieId}_bd1280.jpg", true))
-        }
-        if (posterPath.isNotEmpty()) {
-            candidates.add(Triple("$IMG_POSTER_BASE$posterPath", "${movieId}_ps.jpg", false))
-        }
-        return downloadFirstValidArtwork(candidates)
-    }
-
     private fun downloadFirstValidArtwork(candidates: List<Triple<String, String, Boolean>>): Pair<String, Boolean> {
         for ((url, filename, isBackdrop) in candidates) {
             val target = File(artDir, filename)
@@ -1153,8 +1202,16 @@ class TmdbMetadataStore(context: Context) {
                     showName = obj.optString("showName", ""),
                     seasonNumber = obj.optInt("seasonNumber", 0),
                     episodeNumber = obj.optInt("episodeNumber", 0),
-                    episodeTitle = obj.optString("episodeTitle", "")
-                )
+                    episodeTitle = obj.optString("episodeTitle", ""),
+                    posterFile = obj.optString("posterFile", "")
+                ).let { entry ->
+                    // Upgrade v3.1 "Show Name · S01E02" titles to clean pure show names offline.
+                    if (entry.mediaType == "tv" && entry.showName.isNotEmpty() && entry.displayTitle.contains(" · S")) {
+                        entry.copy(displayTitle = entry.showName)
+                    } else {
+                        entry
+                    }
+                }
             }
         } catch (_: Exception) {
             cache.clear()
@@ -1189,6 +1246,7 @@ class TmdbMetadataStore(context: Context) {
                         put("seasonNumber", v.seasonNumber)
                         put("episodeNumber", v.episodeNumber)
                         put("episodeTitle", v.episodeTitle)
+                        put("posterFile", v.posterFile)
                     }
                 )
             }

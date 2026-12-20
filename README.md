@@ -1,6 +1,13 @@
-# Movies TV app v3.1
+# Movies TV app v3.2
 
-Simple Android TV movie & TV episode list for `/sdcard/Movies`.
+Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.2 changes
+
+- **Cinematic Hero + 2:3 Portrait Poster Shelf:** Reworked the main screen to match streaming TV apps — recognized movies and shows appear as crisp **2:3 portrait poster cards** (`w342`) along a horizontal bottom shelf floating over the focused title's **full-bleed 16:9 landscape backdrop** (`w1280`), with a slim floating top bar and left-aligned hero stage (`Title`, rating, `SUB`, `Ends at`, 2-line synopsis, and `Play` / `Info` / `Delete` actions).
+- **Unmatched local clips stay clean:** Files without TMDB posters sit on the exact same bottom horizon with their 16:9 video frame (keeping the multi-frame hover slideshow alive) and title footer inside a matching dark card.
+- **Human-friendly TV episode labels:** Replaced `Show Name · S01E02` with clean pure show titles (`Severance`) and warm readable episode lines (`Season 1, Episode 1 · Good News About Hell`) on the hero stage, Info overlay, and Delete confirmation dialog, with numeric season/episode sorting.
+- **Dual artwork caching & auto-backfill:** Caches both `w342` portrait posters and `w1280` landscape backdrops separately, automatically fetches missing posters for existing v3.0/v3.1 entries, upgrades legacy `Show · S01E02` cache titles offline, and deletes both files once no remaining entry references them.
 
 ## v3.1 changes
 

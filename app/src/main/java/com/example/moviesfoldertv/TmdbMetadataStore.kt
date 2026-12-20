@@ -1285,9 +1285,31 @@ class TmdbMetadataStore(context: Context) {
                 )
             }
             val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (cacheFile.exists()) cacheFile.delete()
-            tmp.renameTo(cacheFile)
+            val payload = root.toString()
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(cacheFile)) {
+                val bak = File(cacheFile.parentFile, "${cacheFile.name}.bak")
+                if (cacheFile.exists()) {
+                    try {
+                        if (bak.exists()) bak.delete()
+                        cacheFile.copyTo(bak, overwrite = true)
+                        cacheFile.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!tmp.renameTo(cacheFile)) {
+                    try {
+                        tmp.copyTo(cacheFile, overwrite = true)
+                        tmp.delete()
+                    } catch (_: Exception) {
+                        if (!cacheFile.exists() && bak.exists()) {
+                            bak.renameTo(cacheFile)
+                        }
+                    }
+                } else if (bak.exists()) {
+                    bak.delete()
+                }
+            }
         } catch (_: Exception) {
         }
     }

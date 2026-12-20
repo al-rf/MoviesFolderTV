@@ -190,6 +190,8 @@ class MainActivity : Activity() {
     private lateinit var storageUsbOtherSegment: View
     private lateinit var storageUsbFreeSegment: View
     private var usbReceiverRegistered = false
+    private var usbMountRunnable: Runnable? = null
+    private var pendingUsbRefreshOnResume = false
     private val usbMountReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (isFinishing || isDestroyed) return
@@ -200,14 +202,24 @@ class MainActivity : Activity() {
                 action == Intent.ACTION_MEDIA_REMOVED ||
                 action == Intent.ACTION_MEDIA_BAD_REMOVAL
             ) {
-                if (hasReadPermission()) {
-                    mainHandler.postDelayed({
-                        if (!isFinishing && !isDestroyed && hasReadPermission()) {
-                            startFolderWatchers()
-                            loadMoviesAsync(preserveFocus = true, forceRebuild = true)
-                        }
-                    }, if (action == Intent.ACTION_MEDIA_MOUNTED) 900L else 250L)
+                if (!hasReadPermission()) return
+                usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
+                if (isPaused) {
+                    pendingUsbRefreshOnResume = true
+                    return
                 }
+                val delayMs = if (action == Intent.ACTION_MEDIA_MOUNTED) 900L else 250L
+                val task = Runnable {
+                    usbMountRunnable = null
+                    if (!isFinishing && !isDestroyed && !isPaused && hasReadPermission()) {
+                        startFolderWatchers()
+                        loadMoviesAsync(preserveFocus = true, forceRebuild = true)
+                    } else if (isPaused) {
+                        pendingUsbRefreshOnResume = true
+                    }
+                }
+                usbMountRunnable = task
+                mainHandler.postDelayed(task, delayMs)
             }
         }
     }
@@ -389,6 +401,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Allow file:// URIs required by TCL's built-in media player activity.
+        StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
         tmdbStore = TmdbMetadataStore(applicationContext)
         buildScreen()
         registerUsbMountReceiver()
@@ -453,6 +467,8 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(endTimeTicker)
         stopHoverPreview()
         stopFolderWatchers()
+        usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
+        usbMountRunnable = null
         ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::ambientBackdropBack.isInitialized) ambientBackdropBack.animate().cancel()
@@ -466,10 +482,12 @@ class MainActivity : Activity() {
         if (hasReadPermission()) {
             startFolderWatchers()
         }
-        if (wasPaused) {
+        val forceRebuildForUsb = pendingUsbRefreshOnResume
+        pendingUsbRefreshOnResume = false
+        if (wasPaused || forceRebuildForUsb) {
             wasPaused = false
             if (initialScanStarted && ::list.isInitialized && hasReadPermission()) {
-                loadMoviesAsync(preserveFocus = true, forceRebuild = false)
+                loadMoviesAsync(preserveFocus = true, forceRebuild = forceRebuildForUsb)
             }
         }
     }
@@ -480,6 +498,8 @@ class MainActivity : Activity() {
         ambientGeneration.incrementAndGet()
         backdropGeneration.incrementAndGet()
         stopFolderWatchers()
+        usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
+        usbMountRunnable = null
         if (usbReceiverRegistered) {
             try {
                 unregisterReceiver(usbMountReceiver)
@@ -2358,30 +2378,37 @@ class MainActivity : Activity() {
         val sources = discoverStorageSources()
         val internalMovieBytes = items.filter { !it.isRemovable }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
         val usbMovieBytes = items.filter { it.isRemovable }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-        val usbSource = sources.firstOrNull { it.isRemovable }
-
+        val usbSources = sources.filter { it.isRemovable }
+        val seenUsbRoots = HashSet<String>()
         var usbAvail = false
         var usbTotal = 0L
         var usbFree = 0L
-        var usbUsed = 0L
-        var usbOther = 0L
-        var usbPct = 0
-        if (usbSource != null) {
+        var usbDriveCount = 0
+        var firstUsbRoot = ""
+        for (usbSrc in usbSources) {
+            val canon = canonicalKey(usbSrc.root.absolutePath)
+            if (!seenUsbRoots.add(canon)) continue
             try {
-                val uStats = StatFs(usbSource.root.absolutePath)
-                usbTotal = uStats.totalBytes.coerceAtLeast(0L)
-                usbFree = uStats.availableBytes.coerceIn(0L, usbTotal)
-                usbUsed = (usbTotal - usbFree).coerceAtLeast(0L)
-                val clampedUsbMovies = usbMovieBytes.coerceIn(0L, usbUsed)
-                usbOther = (usbUsed - clampedUsbMovies).coerceAtLeast(0L)
-                usbPct = if (usbTotal > 0L) {
-                    ((usbUsed.toDouble() / usbTotal.toDouble()) * 100.0).toInt().coerceIn(0, 100)
-                } else 0
-                usbAvail = usbTotal > 0L
+                val uStats = StatFs(usbSrc.root.absolutePath)
+                val t = uStats.totalBytes.coerceAtLeast(0L)
+                if (t <= 0L) continue
+                val f = uStats.availableBytes.coerceIn(0L, t)
+                usbTotal += t
+                usbFree += f
+                if (firstUsbRoot.isEmpty()) firstUsbRoot = usbSrc.root.absolutePath
+                usbDriveCount++
             } catch (_: Exception) {
-                usbAvail = false
+                // Skip unreadable/unmounted removable volume.
             }
         }
+        val usbUsed = (usbTotal - usbFree).coerceAtLeast(0L)
+        val clampedUsbMovies = usbMovieBytes.coerceIn(0L, usbUsed)
+        val usbOther = (usbUsed - clampedUsbMovies).coerceAtLeast(0L)
+        val usbPct = if (usbTotal > 0L) {
+            ((usbUsed.toDouble() / usbTotal.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+        } else 0
+        usbAvail = usbTotal > 0L && usbDriveCount > 0
+        val usbDisplayLabel = if (usbDriveCount > 1) "USB ($usbDriveCount)" else "USB"
 
         return try {
             val stats = StatFs(Environment.getExternalStorageDirectory().absolutePath)
@@ -2408,8 +2435,8 @@ class MainActivity : Activity() {
                 usbOtherBytes = usbOther,
                 usbFreeBytes = usbFree,
                 usbUsedPercent = usbPct,
-                usbLabel = usbSource?.label ?: "USB",
-                usbRoot = usbSource?.root?.absolutePath ?: ""
+                usbLabel = usbDisplayLabel,
+                usbRoot = firstUsbRoot
             )
         } catch (_: Exception) {
             StorageSnapshot(
@@ -2427,8 +2454,8 @@ class MainActivity : Activity() {
                 usbOtherBytes = usbOther,
                 usbFreeBytes = usbFree,
                 usbUsedPercent = usbPct,
-                usbLabel = usbSource?.label ?: "USB",
-                usbRoot = usbSource?.root?.absolutePath ?: ""
+                usbLabel = usbDisplayLabel,
+                usbRoot = firstUsbRoot
             )
         }
     }
@@ -3465,7 +3492,6 @@ class MainActivity : Activity() {
             return
         }
 
-        StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
         val fileUri = Uri.fromFile(file)
         val tclIntent = Intent(Intent.ACTION_VIEW).apply {
             setClassName(TCL_PACKAGE, TCL_ACTIVITY)
@@ -4484,21 +4510,30 @@ class MainActivity : Activity() {
             previewCache.remove(key)
             videoMetaCache.remove(key)
             if (::tmdbStore.isInitialized) {
+                val deletedCanon = canonicalKey(it.path)
+                val otherCopyExists = allItems.any { other ->
+                    canonicalKey(other.path) != deletedCanon &&
+                        other.name.equals(it.name, ignoreCase = true) &&
+                        other.sizeBytes == it.sizeBytes &&
+                        File(other.path).exists()
+                }
                 val oldEntry = tmdbStore.findCachedForFile(it.name, it.sizeBytes)
                 clearLastPlayedIfMatches(it.path, if (oldEntry != null && oldEntry.mediaType == "tv") oldEntry.tmdbId else 0)
-                if (oldEntry != null) {
-                    if (oldEntry.artworkFile.isNotEmpty()) {
-                        bgBackdropCache.remove(oldEntry.artworkFile)
-                        tmdbArtCache.remove(oldEntry.artworkFile)
-                        if (currentBackdropFile == oldEntry.artworkFile) {
-                            scheduleBackdropFor(null, 0L, force = true)
+                if (!otherCopyExists) {
+                    if (oldEntry != null) {
+                        if (oldEntry.artworkFile.isNotEmpty()) {
+                            bgBackdropCache.remove(oldEntry.artworkFile)
+                            tmdbArtCache.remove(oldEntry.artworkFile)
+                            if (currentBackdropFile == oldEntry.artworkFile) {
+                                scheduleBackdropFor(null, 0L, force = true)
+                            }
+                        }
+                        if (oldEntry.posterFile.isNotEmpty()) {
+                            tmdbArtCache.remove(oldEntry.posterFile)
                         }
                     }
-                    if (oldEntry.posterFile.isNotEmpty()) {
-                        tmdbArtCache.remove(oldEntry.posterFile)
-                    }
+                    tmdbStore.removeEntriesForFile(it.name, it.sizeBytes)
                 }
-                tmdbStore.removeEntriesForFile(it.name, it.sizeBytes)
             }
         }
         lastFocusedPath = pendingFocusAfterDeletePath
@@ -4527,14 +4562,42 @@ class MainActivity : Activity() {
     private fun startFolderWatchers() {
         stopFolderWatchers()
         if (!hasReadPermission()) return
+        val maxWatchers = 16
         val dirsToWatch = mutableListOf<File>()
-        for (src in discoverStorageSources()) {
-            val rootDir = src.moviesDir
-            if (!rootDir.exists() || !rootDir.isDirectory || !rootDir.canRead()) continue
-            if (dirsToWatch.size < 8) dirsToWatch.add(rootDir)
-            rootDir.listFiles()?.forEach { child ->
-                if (dirsToWatch.size < 8 && child.isDirectory && !child.name.startsWith(".") && child.canRead()) {
-                    dirsToWatch.add(child)
+        val watchedCanon = HashSet<String>()
+        val readableRoots = discoverStorageSources()
+            .map { it.moviesDir }
+            .filter { it.exists() && it.isDirectory && it.canRead() }
+
+        // Pass 1: guarantee every drive's root Movies/ folder is watched first.
+        for (rootDir in readableRoots) {
+            val canon = canonicalKey(rootDir.absolutePath)
+            if (dirsToWatch.size < maxWatchers && watchedCanon.add(canon)) {
+                dirsToWatch.add(rootDir)
+            }
+        }
+
+        // Pass 2: breadth-first subfolders up to depth 2 across all drives.
+        if (dirsToWatch.size < maxWatchers) {
+            val queue = ArrayDeque<Pair<File, Int>>()
+            for (rootDir in readableRoots) {
+                queue.add(rootDir to 0)
+            }
+            while (queue.isNotEmpty() && dirsToWatch.size < maxWatchers) {
+                val (current, depth) = queue.removeFirst()
+                if (depth >= 2) continue
+                val children = try {
+                    current.listFiles()
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                for (child in children) {
+                    if (!child.isDirectory || child.name.startsWith(".") || !child.canRead()) continue
+                    val canon = canonicalKey(child.absolutePath)
+                    if (dirsToWatch.size < maxWatchers && watchedCanon.add(canon)) {
+                        dirsToWatch.add(child)
+                        queue.add(child to (depth + 1))
+                    }
                 }
             }
         }

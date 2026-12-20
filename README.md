@@ -1,6 +1,14 @@
-# Movies TV app v3.7
+# Movies TV app v3.8
 
-Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+Simple Android TV movie & TV episode browser for `/sdcard/Movies` and mounted USB drives.
+
+## v3.8 changes (reliability, multi-USB storage & cache safety)
+- **Guaranteed USB folder watching:** `startFolderWatchers()` now reserves watcher slots for every drive's root `Movies/` folder first, then distributes remaining slots (up to 16) breadth-first across subfolders up to depth 2 so internal folders can never starve USB live updates.
+- **Multi-USB storage accuracy:** `readStorageSnapshot()` now aggregates `StatFs` capacity across all mounted removable drives (deduplicated by canonical path) and labels multiple drives as `USB (N)` instead of comparing all USB movie bytes against only the first drive.
+- **Pause-safe USB mount receiver:** Debounces rapid mount/unmount broadcasts, cancels pending callbacks in `onPause()`/`onDestroy()`, and defers USB refreshes until `onResume()` so background scans don't fire while the TCL player is in the foreground.
+- **Duplicate-file TMDB cache protection:** Deleting a movie/episode copy on one drive no longer removes shared TMDB metadata or cached artwork when an identical copy still exists on another drive.
+- **Atomic TMDB cache writes:** `saveToDisk()` now prefers atomic `renameTo()` without deleting the existing cache first, with a `.bak` safety fallback if rename fails.
+- **One-time `StrictMode` setup:** Moved `StrictMode.setVmPolicy(...)` from `openInTclPlayer()` into `onCreate()` while keeping `file://` playback compatibility for TCL's built-in media player.
 
 ## v3.7 changes (Internal + USB storage, Episodes picker clipping & icon fix)
 - **Internal + USB portable storage (Android 12+):** Automatically detects mounted removable USB drives and merges `<USB>/Movies` with internal `/sdcard/Movies` into a single A–Z shelf (including TV show stacking across both drives). Listens for USB plug/unplug events and live file changes, shows a dual Internal + USB storage bar in the header when a drive is plugged in, notes `USB` / `Internal` in the Info dialog, and calculates freed space on the right drive inside the Delete dialog.

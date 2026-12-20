@@ -10,6 +10,7 @@ import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.RecoverableSecurityException
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -63,19 +64,37 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
+    private enum class ShelfCategory(val title: String) {
+        MOVIES("Movies"),
+        TV("TV Shows"),
+        OTHER("Other")
+    }
+
     private data class DisplayEntry(
         val groupKey: String,
         val isGroupedShow: Boolean,
         val showName: String,
         val tmdbId: Int,
         val items: List<VideoItem>,
-        val primaryItem: VideoItem
+        val primaryItem: VideoItem,
+        val category: ShelfCategory = ShelfCategory.OTHER
+    )
+
+    private data class ShelfRef(
+        val category: ShelfCategory,
+        val container: LinearLayout,
+        val headerLabel: TextView,
+        val hintLabel: TextView,
+        val rowScroll: HorizontalScrollView,
+        val rowList: LinearLayout,
+        val cardRefs: MutableList<PosterCardRef> = mutableListOf()
     )
 
     private data class StorageSource(
@@ -153,8 +172,10 @@ class MainActivity : Activity() {
     private lateinit var ambientBackdropBack: ImageView
     private lateinit var ambientBackdropFront: ImageView
     private lateinit var backdropScrim: View
-    private lateinit var scroll: HorizontalScrollView
-    private lateinit var list: LinearLayout
+    private lateinit var shelvesScroll: ScrollView
+    private lateinit var shelvesContainer: LinearLayout
+    private val renderedShelves = mutableListOf<ShelfRef>()
+    private val lastSelectedInShelf = mutableMapOf<ShelfCategory, Int>()
     private lateinit var subtitle: TextView
     private lateinit var heroSection: LinearLayout
     private lateinit var heroTitle: TextView
@@ -389,7 +410,7 @@ class MainActivity : Activity() {
             RegexOption.IGNORE_CASE
         )
         private val RELEASE_TAG_REGEX = Regex(
-            """^(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|bluray|bdrip|brrip|webrip|webdl|web|hdrip|dvdrip|hdtv|remux|cam|ts|hdcam|x264|x265|h264|h265|hevc|avc|av1|xvid|divx|10bit|8bit|hdr|hdr10|dv|dovi|aac|ac3|eac3|dts|atmos|truehd|flac|mp3|dual|multi|dubbed|subbed|remastered|extended|unrated|theatrical|proper|repack|internal|yify|yts|rarbg|evo|etrg|sparks|geckos|fgt|psa|tgx|galaxyrg|mx)$""",
+            """^(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|bluray|bdrip|brrip|webrip|webdl|web|hdrip|dvdrip|hdtv|remux|cam|ts|hdcam|x264|x265|h264|h265|hevc|avc|av1|xvid|divx|10bit|8bit|hdr|hdr10|dv|dovi|aac|ac3|eac3|dts|atmos|truehd|flac|mp3|dual|multi|dubbed|subbed|remastered|extended|unrated|theatrical|proper|repack|internal|yify|yts|rarbg|evo|etrg|sparks|geckos|fgt|psa|tgx|galaxyrg|mx|rcvr|utr|qxr|tigole|joy|vyndros)$""",
             RegexOption.IGNORE_CASE
         )
         private val TRAILING_GROUP_REGEX = Regex(
@@ -486,7 +507,7 @@ class MainActivity : Activity() {
         pendingUsbRefreshOnResume = false
         if (wasPaused || forceRebuildForUsb) {
             wasPaused = false
-            if (initialScanStarted && ::list.isInitialized && hasReadPermission()) {
+            if (initialScanStarted && ::shelvesContainer.isInitialized && hasReadPermission()) {
                 loadMoviesAsync(preserveFocus = true, forceRebuild = forceRebuildForUsb)
             }
         }
@@ -596,7 +617,7 @@ class MainActivity : Activity() {
         val iconView = ImageView(this).apply {
             setImageResource(R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Movies app icon"
+            contentDescription = "Wiesflix app icon"
         }
         iconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
         header.addView(iconFrame, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) })
@@ -605,7 +626,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         val titleText = TextView(this).apply {
-            text = "Movies"
+            text = "Wiesflix"
             textSize = 21f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFFAFAFA.toInt())
@@ -947,22 +968,22 @@ class MainActivity : Activity() {
 
         foreground.addView(heroHost, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Bottom 2:3 Portrait Poster Shelf (with matching-height cards for unmatched videos)
-        list = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            setPadding(dp(40), dp(14), dp(40), dp(18))
+        // Bottom subdivided shelves: Movies, TV Shows, Other (only non-empty categories are shown)
+        shelvesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(0, dp(2), 0, dp(16))
         }
-        scroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
+        shelvesScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = false
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
             clipToPadding = false
-            addView(list)
+            addView(shelvesContainer, FrameLayout.LayoutParams(-1, -2))
         }
-        foreground.addView(scroll, LinearLayout.LayoutParams(-1, dp(212)))
+        foreground.addView(shelvesScroll, LinearLayout.LayoutParams(-1, dp(246)))
 
         root.addView(foreground, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -1090,7 +1111,8 @@ class MainActivity : Activity() {
                         showName = tvNames[tmdbId] ?: primary.cleanTitle,
                         tmdbId = tmdbId,
                         items = sortedEps,
-                        primaryItem = primary
+                        primaryItem = primary,
+                        category = ShelfCategory.TV
                     )
                 )
             } else {
@@ -1102,7 +1124,8 @@ class MainActivity : Activity() {
                         showName = tvNames[tmdbId] ?: only.cleanTitle,
                         tmdbId = tmdbId,
                         items = sortedEps,
-                        primaryItem = only
+                        primaryItem = only,
+                        category = ShelfCategory.TV
                     )
                 )
             }
@@ -1110,6 +1133,12 @@ class MainActivity : Activity() {
 
         for (item in singles) {
             val entry = entryForItem(item)
+            val cat = when {
+                entry != null && entry.matched && entry.mediaType == "tv" -> ShelfCategory.TV
+                entry != null && entry.matched -> ShelfCategory.MOVIES
+                ::tmdbStore.isInitialized && tmdbStore.parseTvEpisodeQuery(item.name) != null -> ShelfCategory.TV
+                else -> ShelfCategory.OTHER
+            }
             result.add(
                 DisplayEntry(
                     groupKey = item.path,
@@ -1117,18 +1146,20 @@ class MainActivity : Activity() {
                     showName = entry?.showName ?: "",
                     tmdbId = if (entry != null && entry.matched && entry.mediaType == "tv") entry.tmdbId else 0,
                     items = listOf(item),
-                    primaryItem = item
+                    primaryItem = item,
+                    category = cat
                 )
             )
         }
 
         return result.sortedWith(
-            compareBy<DisplayEntry> { de ->
-                val raw = (if (de.isGroupedShow) de.showName else displayTitleFor(de.primaryItem)).trim().lowercase(Locale.US)
-                raw.replace(SORT_LEADING_ARTICLE_REGEX, "").trim().ifEmpty { raw }
-            }.thenBy { de ->
-                de.primaryItem.name.lowercase(Locale.US)
-            }
+            compareBy<DisplayEntry> { it.category.ordinal }
+                .thenBy { de ->
+                    val raw = (if (de.isGroupedShow) de.showName else displayTitleFor(de.primaryItem)).trim().lowercase(Locale.US)
+                    raw.replace(SORT_LEADING_ARTICLE_REGEX, "").trim().ifEmpty { raw }
+                }.thenBy { de ->
+                    de.primaryItem.name.lowercase(Locale.US)
+                }
         )
     }
 
@@ -1145,7 +1176,7 @@ class MainActivity : Activity() {
                 nextGroups.indices.all {
                     val a = nextGroups[it]
                     val b = renderedDisplayEntries[it]
-                    a.groupKey == b.groupKey && a.items.size == b.items.size
+                    a.groupKey == b.groupKey && a.items.size == b.items.size && a.category == b.category
                 }
             if (!sameStructure) {
                 renderMovies(items, latestStorage, scanGeneration.get(), preserveFocus = true)
@@ -1245,17 +1276,22 @@ class MainActivity : Activity() {
     private fun ensureVisibleWithMargin(card: View) {
         card.post {
             if (isFinishing || isDestroyed) return@post
-            val scrollLeft = scroll.scrollX
-            val scrollWidth = scroll.width
-            if (scrollWidth <= 0) return@post
-            val margin = dp(48)
-            val cardLeft = card.left
-            val cardRight = card.right
-            if (cardLeft - margin < scrollLeft) {
-                scroll.smoothScrollTo((cardLeft - margin).coerceAtLeast(0), 0)
-            } else if (cardRight + margin > scrollLeft + scrollWidth) {
-                scroll.smoothScrollTo((cardRight + margin - scrollWidth).coerceAtLeast(0), 0)
+            val shelf = renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it.cardView === card } } ?: return@post
+            val hScroll = shelf.rowScroll
+            val scrollLeft = hScroll.scrollX
+            val scrollWidth = hScroll.width
+            if (scrollWidth > 0) {
+                val margin = dp(48)
+                val cardLeft = card.left
+                val cardRight = card.right
+                if (cardLeft - margin < scrollLeft) {
+                    hScroll.smoothScrollTo((cardLeft - margin).coerceAtLeast(0), 0)
+                } else if (cardRight + margin > scrollLeft + scrollWidth) {
+                    hScroll.smoothScrollTo((cardRight + margin - scrollWidth).coerceAtLeast(0), 0)
+                }
             }
+            val targetY = shelf.container.top.coerceAtLeast(0)
+            shelvesScroll.smoothScrollTo(0, targetY)
         }
     }
 
@@ -1348,10 +1384,11 @@ class MainActivity : Activity() {
         storageMoviesText.text = "Permission required"
         storageOtherText.text = ""
         storageFreeText.text = ""
-        list.removeAllViews()
+        shelvesContainer.removeAllViews()
+        renderedShelves.clear()
         renderedRows.clear()
         heroSection.visibility = View.GONE
-        scroll.visibility = View.INVISIBLE
+        shelvesScroll.visibility = View.INVISIBLE
         emptyStateTitle.text = "Allow media access to browse /sdcard/Movies"
         emptyStateSubtitle.text = "Select Refresh in the top right and choose Allow when prompted."
         emptyStateView.visibility = View.VISIBLE
@@ -2229,7 +2266,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed || generation != scanGeneration.get()) return@post
                 allItems = rawItems
                 latestStorage = storage
-                if (!forceRebuild && sortedItems == renderedItems && list.childCount > 0) {
+                if (!forceRebuild && sortedItems == renderedItems && renderedRows.isNotEmpty()) {
                     updateStorageUi(storage)
                     updateSubtitle(sortedItems.size)
                     return@post
@@ -2303,7 +2340,12 @@ class MainActivity : Activity() {
                     while (c.moveToNext()) {
                         val uri = ContentUris.withAppendedId(collection, c.getLong(idCol))
                         val name = c.getString(nameCol) ?: "Video"
-                        val mime = c.getString(mimeCol) ?: guessMimeType(name)
+                        val rawMime = c.getString(mimeCol)?.trim().orEmpty()
+                        val mime = if (rawMime.isEmpty() || rawMime == "application/octet-stream" || !rawMime.startsWith("video/")) {
+                            guessMimeType(name)
+                        } else {
+                            rawMime
+                        }
                         val rawPath = if (pathCol >= 0) c.getString(pathCol) else null
                         val actualPath = rawPath ?: File(dir, name).absolutePath
                         val file = File(actualPath)
@@ -2570,7 +2612,8 @@ class MainActivity : Activity() {
         renderedDisplayEntries = displayEntries
         updateStorageUi(storage)
         updateSubtitle(items.size)
-        list.removeAllViews()
+        shelvesContainer.removeAllViews()
+        renderedShelves.clear()
         renderedRows.clear()
 
         if (displayEntries.isEmpty()) {
@@ -2584,7 +2627,7 @@ class MainActivity : Activity() {
                 "Copy video files into the Movies folder and press Refresh."
             }
             emptyStateView.visibility = View.VISIBLE
-            scroll.visibility = View.INVISIBLE
+            shelvesScroll.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
             scheduleBackdropFor(null, 0L)
             refreshButton.nextFocusDownId = View.NO_ID
@@ -2594,21 +2637,100 @@ class MainActivity : Activity() {
 
         heroSection.visibility = View.VISIBLE
         emptyStateView.visibility = View.GONE
-        scroll.visibility = View.VISIBLE
+        shelvesScroll.visibility = View.VISIBLE
 
         val retryTmdb = forceTmdbRetry
         forceTmdbRetry = false
 
-        displayEntries.forEachIndexed { index, displayEntry ->
-            val ref = createPosterCard(displayEntry, index, generation, retryTmdb)
-            renderedRows.add(ref)
-            val lp = LinearLayout.LayoutParams(
-                ref.cardView.layoutParams.width,
-                dp(180)
-            ).apply {
-                if (index < displayEntries.lastIndex) rightMargin = dp(14)
+        val groupedByCategory = displayEntries.groupBy { it.category }
+        val nonEmptyCategories = listOf(ShelfCategory.MOVIES, ShelfCategory.TV, ShelfCategory.OTHER)
+            .filter { !groupedByCategory[it].isNullOrEmpty() }
+
+        var globalIndex = 0
+        nonEmptyCategories.forEachIndexed { shelfIdx, category ->
+            val entriesInShelf = groupedByCategory[category].orEmpty()
+            val prevCat = nonEmptyCategories.getOrNull(shelfIdx - 1)
+            val nextCat = nonEmptyCategories.getOrNull(shelfIdx + 1)
+
+            val shelfBlock = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                setPadding(0, if (shelfIdx == 0) dp(2) else dp(8), 0, dp(4))
             }
-            list.addView(ref.cardView, lp)
+
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(40), dp(2), dp(40), dp(4))
+            }
+            val fileCountInShelf = entriesInShelf.sumOf { it.items.size }
+            val labelText = TextView(this).apply {
+                text = if (category == ShelfCategory.TV && fileCountInShelf != entriesInShelf.size) {
+                    "${category.title}   ·   ${entriesInShelf.size} shows ($fileCountInShelf eps)"
+                } else {
+                    "${category.title}   ·   ${entriesInShelf.size}"
+                }
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(0xFFA1A1AA.toInt())
+                setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
+            }
+            val hintParts = mutableListOf<String>()
+            if (prevCat != null) hintParts.add("↑ ${prevCat.title}")
+            if (nextCat != null) hintParts.add("↓ ${nextCat.title}")
+            val hintText = TextView(this).apply {
+                text = hintParts.joinToString("   ")
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(0x88E4E4E7.toInt())
+                setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+            }
+            headerRow.addView(labelText, LinearLayout.LayoutParams(0, -2, 1f))
+            headerRow.addView(hintText, LinearLayout.LayoutParams(-2, -2))
+            shelfBlock.addView(headerRow, LinearLayout.LayoutParams(-1, dp(24)))
+
+            val rowList = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                setPadding(dp(40), dp(10), dp(40), dp(14))
+                clipChildren = false
+                clipToPadding = false
+            }
+            val rowScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                setBackgroundColor(Color.TRANSPARENT)
+                clipChildren = false
+                clipToPadding = false
+                addView(rowList)
+            }
+            shelfBlock.addView(rowScroll, LinearLayout.LayoutParams(-1, dp(204)))
+
+            val shelfRef = ShelfRef(
+                category = category,
+                container = shelfBlock,
+                headerLabel = labelText,
+                hintLabel = hintText,
+                rowScroll = rowScroll,
+                rowList = rowList
+            )
+
+            entriesInShelf.forEachIndexed { localIdx, displayEntry ->
+                val ref = createPosterCard(displayEntry, globalIndex, generation, retryTmdb)
+                globalIndex++
+                renderedRows.add(ref)
+                shelfRef.cardRefs.add(ref)
+                val lp = LinearLayout.LayoutParams(
+                    ref.cardView.layoutParams.width,
+                    dp(180)
+                ).apply {
+                    if (localIdx < entriesInShelf.lastIndex) rightMargin = dp(14)
+                }
+                rowList.addView(ref.cardView, lp)
+            }
+
+            renderedShelves.add(shelfRef)
+            shelvesContainer.addView(shelfBlock, LinearLayout.LayoutParams(-1, -2))
         }
 
         val targetKey = if (preserveFocus) lastFocusedPath else null
@@ -2677,6 +2799,15 @@ class MainActivity : Activity() {
         val ref = renderedRows.getOrNull(index) ?: return
         selectedIndex = index
         val displayEntry = ref.displayEntry
+        val activeShelf = renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it === ref } }
+        if (activeShelf != null) {
+            val localIdx = activeShelf.cardRefs.indexOf(ref)
+            if (localIdx >= 0) lastSelectedInShelf[activeShelf.category] = localIdx
+        }
+        for (sr in renderedShelves) {
+            val isActive = sr === activeShelf
+            sr.headerLabel.setTextColor(if (isActive) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
+        }
         val item = displayEntry.primaryItem
         lastFocusedPath = item.path
         focusedRowPath = item.path
@@ -2791,12 +2922,27 @@ class MainActivity : Activity() {
         trailingBtn.nextFocusUpId = refreshButton.id
         trailingBtn.nextFocusDownId = activeCard.id
 
-        for (i in renderedRows.indices) {
-            val card = renderedRows[i].cardView
-            card.nextFocusUpId = heroPlayBtn.id
-            card.nextFocusDownId = card.id
-            card.nextFocusLeftId = if (i == 0) card.id else renderedRows[i - 1].cardView.id
-            card.nextFocusRightId = if (i == renderedRows.lastIndex) card.id else renderedRows[i + 1].cardView.id
+        for (sIdx in renderedShelves.indices) {
+            val shelf = renderedShelves[sIdx]
+            val cards = shelf.cardRefs
+            if (cards.isEmpty()) continue
+            val prevShelf = renderedShelves.getOrNull(sIdx - 1)
+            val nextShelf = renderedShelves.getOrNull(sIdx + 1)
+            val prevTargetId = prevShelf?.let { ps ->
+                val remembered = (lastSelectedInShelf[ps.category] ?: 0).coerceIn(0, ps.cardRefs.lastIndex)
+                ps.cardRefs[remembered].cardView.id
+            } ?: heroPlayBtn.id
+            val nextTargetId = nextShelf?.let { ns ->
+                val remembered = (lastSelectedInShelf[ns.category] ?: 0).coerceIn(0, ns.cardRefs.lastIndex)
+                ns.cardRefs[remembered].cardView.id
+            }
+            for (i in cards.indices) {
+                val card = cards[i].cardView
+                card.nextFocusUpId = prevTargetId
+                card.nextFocusDownId = nextTargetId ?: card.id
+                card.nextFocusLeftId = if (i == 0) card.id else cards[i - 1].cardView.id
+                card.nextFocusRightId = if (i == cards.lastIndex) card.id else cards[i + 1].cardView.id
+            }
         }
     }
 
@@ -2811,7 +2957,7 @@ class MainActivity : Activity() {
 
     private fun subtitleTextFor(item: VideoItem, entry: TmdbMetadataStore.TmdbEntry?): Pair<String, Boolean> {
         return if (entry != null && entry.matched && entry.mediaType == "tv") {
-            val epLabel = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle)
+            val epLabel = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle, entry.endEpisode)
             epLabel to true
         } else if (entry != null && entry.matched) {
             "" to false
@@ -2842,7 +2988,7 @@ class MainActivity : Activity() {
         }
         val tmdb = lookupTmdbEntry(ref.item, durationMs)
         if (tmdb != null && tmdb.matched && tmdb.mediaType == "tv" && tmdb.seasonNumber > 0 && tmdb.episodeNumber > 0) {
-            ref.badgeLabel.text = "S${tmdb.seasonNumber} E${tmdb.episodeNumber}"
+            ref.badgeLabel.text = if (tmdb.endEpisode > tmdb.episodeNumber) "S${tmdb.seasonNumber} E${tmdb.episodeNumber}–${tmdb.endEpisode}" else "S${tmdb.seasonNumber} E${tmdb.episodeNumber}"
             ref.badgeLabel.setTextColor(0xFFFDE68A.toInt())
             ref.badgeLabel.visibility = View.VISIBLE
             return
@@ -3233,7 +3379,7 @@ class MainActivity : Activity() {
             var subtitlesChecked = subtitlesAlreadyChecked
             var ambientColor = cachedMeta?.ambientColor ?: 0
 
-            val needsRetriever = durationMs <= 0L || widthPx <= 0 || heightPx <= 0
+            val needsRetriever = durationMs <= 0L || widthPx <= 0 || heightPx <= 0 || (bitmap == null && cachedTmdb?.matched != true)
             if (needsRetriever) {
                 val retriever = MediaMetadataRetriever()
                 try {
@@ -3257,7 +3403,10 @@ class MainActivity : Activity() {
                     }
                     if (bitmap == null && cachedTmdb?.matched != true) {
                         val frame = if (durationMs > 5000L) {
-                            retriever.getFrameAtTime(2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            val probeUs = (durationMs * 100L).coerceIn(1_500_000L, 15_000_000L)
+                            retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: retriever.getFrameAtTime(2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: retriever.frameAtTime
                         } else {
                             retriever.frameAtTime
                         }
@@ -3492,25 +3641,88 @@ class MainActivity : Activity() {
             return
         }
 
-        val fileUri = Uri.fromFile(file)
-        val tclIntent = Intent(Intent.ACTION_VIEW).apply {
-            setClassName(TCL_PACKAGE, TCL_ACTIVITY)
-            setDataAndType(fileUri, item.mime)
-        }
-        try {
-            startActivity(tclIntent)
-            return
-        } catch (_: Exception) {
-            // Fall back to system video player intent if TCL component is unavailable.
+        val mime = if (item.mime.isBlank() || item.mime == "application/octet-stream" || !item.mime.startsWith("video/")) {
+            guessMimeType(item.name)
+        } else {
+            item.mime
         }
 
-        val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
-            if (item.uri != null) {
-                setDataAndType(item.uri, item.mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } else {
-                setDataAndType(fileUri, item.mime)
+        // Fast path: if MediaStore content:// URI is already known, launch directly with read permission.
+        if (item.uri != null) {
+            launchTclPlayerWithUri(item, mime, item.uri, file)
+            return
+        }
+
+        // Disk-fallback path (common right after plugging in a 2TB USB SSD):
+        // resolve a MediaStore content:// URI briefly so TCL's native Media Player can read it reliably.
+        ioExecutor.execute {
+            var scannedUri: Uri? = null
+            try {
+                val latch = CountDownLatch(1)
+                MediaScannerConnection.scanFile(
+                    this@MainActivity,
+                    arrayOf(file.absolutePath),
+                    arrayOf(mime)
+                ) { _, uri ->
+                    scannedUri = uri
+                    latch.countDown()
+                }
+                latch.await(700L, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
             }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    launchTclPlayerWithUri(item, mime, scannedUri, file)
+                }
+            }
+        }
+    }
+
+    private fun launchTclPlayerWithUri(item: VideoItem, mime: String, contentUri: Uri?, file: File) {
+        val fileUri = Uri.fromFile(file)
+
+        // Primary: MediaStore content:// URI with explicit read grant & ClipData.
+        // Fixes TCL Media Player's "Unable to get the media resource file" on removable USB SSDs
+        // and on filenames containing #, ?, &, apostrophes, or brackets.
+        if (contentUri != null) {
+            try {
+                grantUriPermission(TCL_PACKAGE, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            val tclContentIntent = Intent(Intent.ACTION_VIEW).apply {
+                setClassName(TCL_PACKAGE, TCL_ACTIVITY)
+                setDataAndType(contentUri, mime)
+                clipData = ClipData.newRawUri(item.name, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                startActivity(tclContentIntent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+
+        // Secondary: direct file:// URI to TCL player component.
+        val tclFileIntent = Intent(Intent.ACTION_VIEW).apply {
+            setClassName(TCL_PACKAGE, TCL_ACTIVITY)
+            setDataAndType(fileUri, mime)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(tclFileIntent)
+            return
+        } catch (_: Exception) {
+        }
+
+        // Tertiary: generic system video player intent.
+        val fallbackUri = contentUri ?: fileUri
+        val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(fallbackUri, mime)
+            if (contentUri != null) {
+                clipData = ClipData.newRawUri(item.name, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
             startActivity(fallbackIntent)
@@ -3622,7 +3834,7 @@ class MainActivity : Activity() {
         })
 
         if (isTvEpisode && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
-            val epLine = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle)
+            val epLine = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle, entry.endEpisode)
             body.addView(TextView(this).apply {
                 text = epLine
                 textSize = 14.5f
@@ -4050,8 +4262,9 @@ class MainActivity : Activity() {
                 )
             }, FrameLayout.LayoutParams(-1, -1))
 
+            val epEndNum = epEntry?.endEpisode ?: 0
             val epBadgeText = if (seasonNum > 0 && episodeNum > 0) {
-                "S$seasonNum E$episodeNum"
+                if (epEndNum > episodeNum) "S$seasonNum E$episodeNum–$epEndNum" else "S$seasonNum E$episodeNum"
             } else {
                 "${idx + 1}"
             }
@@ -4327,7 +4540,7 @@ class MainActivity : Activity() {
         val shownTitle = if (tmdbForDel != null && tmdbForDel.matched && tmdbForDel.displayTitle.isNotEmpty()) {
             if (isTvDel) {
                 val baseShow = tmdbForDel.showName.ifEmpty { tmdbForDel.displayTitle }
-                val epBase = TmdbMetadataStore.formatEpisodeLabel(tmdbForDel.seasonNumber, tmdbForDel.episodeNumber)
+                val epBase = TmdbMetadataStore.formatEpisodeLabel(tmdbForDel.seasonNumber, tmdbForDel.episodeNumber, endEpisode = tmdbForDel.endEpisode)
                 if (epBase.isNotEmpty()) "$baseShow — $epBase" else baseShow
             } else if (tmdbForDel.year > 0) {
                 "${tmdbForDel.displayTitle} (${tmdbForDel.year})"

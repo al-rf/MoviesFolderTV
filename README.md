@@ -1,4 +1,19 @@
-# Movies TV app v3.8
+# Wiesflix (Movies TV app) v3.9
+
+Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v3.9 changes (Wiesflix rebrand, 3 category shelves, better TMDB matching & TCL playback fix)
+- **Wiesflix header branding:** Updated the top-left header title from `Movies` to `Wiesflix` while keeping `com.example.moviesfoldertv`.
+- **Movies / TV Shows / Other shelves:** Automatically subdivides the library into **Movies**, **TV Shows**, and **Other** (personal/unrecognized videos), showing only non-empty divisions with remote Up/Down navigation, remembered per-shelf cursor positions, and live counts.
+- **Personal video still thumbnails:** Added a `MediaMetadataRetriever` frame fallback (sampling 10% into the video, clamped 1.5s–15s) even when MediaStore already reported duration/dimensions so videos in **Other** always show a real video still.
+- **Much better TMDB recognition:**
+  - Strips apostrophes before punctuation normalization so `"A.Bugs.Life.1998.1080p.BluRay.x264.YIFY"` matches **A Bug's Life** (`1.0` exact score), plus space-collapsed matching and search fallback retries.
+  - Supports multi-episode files like `Phineas and Ferb - S01E19-E20 - ... [UTR]` by parsing `endEpisode`, summing combined TMDB episode runtimes, joining episode titles, and displaying `S1 E19–20` / `Season 1, Episodes 19–20`.
+  - Bumped `MATCHER_VERSION = 2` so previously unmatched files retry automatically on upgrade while keeping all already-matched entries and cached artwork.
+- **Fixed TCL player `"Unable to get the media resource file"`:** Prefers MediaStore `content://` URIs with explicit `ClipData` and `FLAG_GRANT_READ_URI_PERMISSION` (and runs a short `MediaScannerConnection.scanFile` lookup for unindexed USB SSD files before falling back to `file://`), fixing playback errors on removable USB drives and filenames with special characters (`#`, `?`, `&`, `'`, `[`, `]`).
+- **Expanded release tags:** Added `rcvr`, `utr`, `qxr`, `tigole`, `joy`, `vyndros` to filename tag stripping and normalized invalid MediaStore MIME types.
+
+## v3.8 changes (reliability, multi-USB storage & cache safety)
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies` and mounted USB drives.
 

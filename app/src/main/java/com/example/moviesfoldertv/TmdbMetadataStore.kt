@@ -284,11 +284,17 @@ class TmdbMetadataStore(context: Context) {
             if (existing.matched) {
                 val artExists = existing.artworkFile.isEmpty() || File(artDir, existing.artworkFile).exists()
                 val posterExists = existing.posterFile.isNotEmpty() && File(artDir, existing.posterFile).exists()
-                if (artExists && posterExists) return existing
+                if (artExists && posterExists) {
+                    if (existing.mediaType == "tv" && existing.showName.isNotEmpty() && existing.displayTitle.contains(" · S")) {
+                        val cleaned = existing.copy(displayTitle = existing.showName)
+                        putAndSave(key, cleaned)
+                        return cleaned
+                    }
+                    return existing
+                }
                 // Lightweight poster backfill for v3.0/v3.1 cached items (no re-search, keeps backdrop).
                 if (artExists && !posterExists && existing.tmdbId > 0) {
-                    val backfilled = backfillPoster(key, existing)
-                    if (backfilled != null) return backfilled
+                    return backfillPoster(key, existing) ?: existing
                 }
             } else {
                 // Retry automatically if a TV episode was previously cached as a movie miss in v3.0.

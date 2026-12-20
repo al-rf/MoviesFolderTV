@@ -1,6 +1,18 @@
-# Movies TV app v3.2
+# Movies TV app v3.4
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.4 changes (consistency & UX polish)
+
+- **3-state poster focus ring:** The active movie/episode poster now keeps a soft gold outline when focus moves up to `Play` / `Info` / `Delete` / `Sort` / `Refresh`, matching the Hero Stage at all times (with matching `10dp` corners and a crisp `2dp` gold ring on focus).
+- **Unified permission & empty states:** Fixed the storage-permission prompt so it uses the same centered card as the empty-folder state instead of inserting a card inside the horizontal shelf.
+- **Consistent labels & dialogs:** Both the Hero Stage and Info overlay use **`▶  Play`**, the TV Delete dialog reads cleanly as `Show Name — Season 1, Episode 1` with the episode title in gold underneath, and the interactive preview now enforces the exact same single-focus gold highlight rule as Android TV.
+
+## v3.3 changes (build fix & polish)
+
+- **Fixed GitHub Actions build blockers:** Replaced nonexistent `R.drawable.app_icon_art` with `R.mipmap.ic_launcher`, and passed the required neighbor `nextFocusPath` argument in the hero `Delete` button handler so focus glides to the next poster after deleting.
+- **TV screen proportion polish:** Tuned top bar, hero stage, and bottom 2:3 portrait poster shelf (`120×180dp` posters, `208×180dp` local clip cards) specifically for standard `960×540dp` TCL Android TV displays so 6+ posters fit cleanly across the shelf with generous focus-zoom headroom and space for 2-line titles, episode subtitles, and synopses.
+- **Logic & state polish:** Added forced backdrop clearing when sorting/deleting moves focus to an unmatched clip, prevented dialog button focus from clearing the active movie's background artwork, kept `backfillPoster` from triggering unnecessary full re-searches when a title has no poster or hits a network blip, and cleaned up legacy `Show · S01E02` titles automatically even when cached posters already exist.
 
 ## v3.2 changes
 

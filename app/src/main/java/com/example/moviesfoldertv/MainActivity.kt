@@ -133,6 +133,8 @@ class MainActivity : Activity() {
     private lateinit var heroInfoBtn: TextView
     private lateinit var heroDeleteBtn: TextView
     private lateinit var emptyStateView: LinearLayout
+    private lateinit var emptyStateTitle: TextView
+    private lateinit var emptyStateSubtitle: TextView
     private lateinit var sortButton: TextView
     private lateinit var refreshButton: TextView
     private lateinit var storageMoviesDot: View
@@ -467,7 +469,7 @@ class MainActivity : Activity() {
         header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(44), dp(22), dp(44), dp(10))
+            setPadding(dp(40), dp(16), dp(40), dp(6))
             setBackgroundColor(Color.TRANSPARENT)
         }
 
@@ -480,7 +482,7 @@ class MainActivity : Activity() {
             clipToOutline = true
         }
         val iconView = ImageView(this).apply {
-            setImageResource(R.drawable.app_icon_art)
+            setImageResource(R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.CENTER_CROP
             contentDescription = "Movies app icon"
         }
@@ -569,7 +571,7 @@ class MainActivity : Activity() {
         storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(5) })
         header.addView(storageWidget, LinearLayout.LayoutParams(dp(344), -2))
 
-        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
+        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY) {
             toggleSortMode()
         }.apply {
             id = View.generateViewId()
@@ -578,7 +580,7 @@ class MainActivity : Activity() {
         }
         header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(40)).apply { rightMargin = dp(10) })
 
-        refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
+        refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
             scanAndRefresh(preserveFocus = false)
         }.apply {
             id = View.generateViewId()
@@ -593,7 +595,7 @@ class MainActivity : Activity() {
 
         // Hero Stage (middle-left over wide-open landscape backdrop)
         val heroHost = FrameLayout(this).apply {
-            setPadding(dp(44), dp(8), dp(44), dp(4))
+            setPadding(dp(40), dp(4), dp(40), dp(2))
             clipChildren = false
             clipToPadding = false
         }
@@ -605,7 +607,7 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         heroTitle = TextView(this).apply {
-            textSize = 33f
+            textSize = 30f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFFAFAFA.toInt())
             maxLines = 2
@@ -679,18 +681,18 @@ class MainActivity : Activity() {
         heroActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(14), 0, dp(4))
+            setPadding(0, dp(11), 0, dp(4))
             clipChildren = false
             clipToPadding = false
         }
-        heroPlayBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY, clearBgOnFocus = false) {
+        heroPlayBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY) {
             val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
             openInTclPlayer(item)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(112)
         }
-        heroInfoBtn = makeActionButton("Info", role = ButtonRole.SECONDARY, clearBgOnFocus = false) {
+        heroInfoBtn = makeActionButton("Info", role = ButtonRole.SECONDARY) {
             val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
             val metaNow = videoMetaCache[cacheKey(item)]
             val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
@@ -703,9 +705,11 @@ class MainActivity : Activity() {
             minWidth = dp(86)
             visibility = View.GONE
         }
-        heroDeleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE, clearBgOnFocus = false) {
+        heroDeleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
             val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
-            confirmDelete(item)
+            val nextPath = renderedRows.getOrNull(selectedIndex + 1)?.item?.path
+                ?: renderedRows.getOrNull(selectedIndex - 1)?.item?.path
+            confirmDelete(item, nextPath)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(92)
@@ -735,20 +739,22 @@ class MainActivity : Activity() {
                 setStroke(dp(1), 0xFF25252E.toInt())
             }
         }
-        emptyStateView.addView(TextView(this).apply {
+        emptyStateTitle = TextView(this).apply {
             text = "No videos in /sdcard/Movies"
             textSize = 18f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFAFAFA.toInt())
             gravity = Gravity.CENTER
-        })
-        emptyStateView.addView(TextView(this).apply {
+        }
+        emptyStateSubtitle = TextView(this).apply {
             text = "Copy video files into the Movies folder and press Refresh."
             textSize = 14f
             setTextColor(0xFFA1A1AA.toInt())
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, 0)
-        })
+        }
+        emptyStateView.addView(emptyStateTitle)
+        emptyStateView.addView(emptyStateSubtitle)
         heroHost.addView(emptyStateView, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
 
         foreground.addView(heroHost, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -757,7 +763,7 @@ class MainActivity : Activity() {
         list = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
-            setPadding(dp(44), dp(12), dp(44), dp(22))
+            setPadding(dp(40), dp(14), dp(40), dp(18))
             clipChildren = false
             clipToPadding = false
         }
@@ -768,7 +774,7 @@ class MainActivity : Activity() {
             clipToPadding = false
             addView(list)
         }
-        foreground.addView(scroll, LinearLayout.LayoutParams(-1, dp(236)))
+        foreground.addView(scroll, LinearLayout.LayoutParams(-1, dp(212)))
 
         root.addView(foreground, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
@@ -910,12 +916,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun thumbBorderDrawable(focused: Boolean): GradientDrawable {
+    private fun thumbBorderDrawable(focused: Boolean, selected: Boolean = false): GradientDrawable {
+        val strokeColor = when {
+            focused -> ACCENT_GOLD
+            selected -> 0x88F9BA17.toInt()
+            else -> 0x26FFFFFF
+        }
+        val strokeWidth = if (focused) dp(2) else dp(1)
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(9).toFloat()
+            cornerRadius = dp(10).toFloat()
             setColor(Color.TRANSPARENT)
-            setStroke(dp(1), if (focused) 0x99F9BA17.toInt() else 0xFF222228.toInt())
+            setStroke(strokeWidth, strokeColor)
+        }
+    }
+
+    private fun updatePosterSelectionBorders() {
+        for (i in renderedRows.indices) {
+            val r = renderedRows[i]
+            r.borderView.background = thumbBorderDrawable(
+                focused = r.cardView.hasFocus(),
+                selected = i == selectedIndex
+            )
         }
     }
 
@@ -949,7 +971,7 @@ class MainActivity : Activity() {
     private fun makeActionButton(
         label: String,
         role: ButtonRole,
-        clearBgOnFocus: Boolean = true,
+        clearBgOnFocus: Boolean = false,
         action: () -> Unit
     ): TextView {
         return TextView(this).apply {
@@ -1036,27 +1058,14 @@ class MainActivity : Activity() {
         storageOtherText.text = ""
         storageFreeText.text = ""
         list.removeAllViews()
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(32), dp(42), dp(32), dp(42))
-            background = rowBackground(focused = false)
-        }
-        card.addView(TextView(this).apply {
-            text = "Allow media access to browse /sdcard/Movies"
-            textSize = 18f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(0xFFFAFAFA.toInt())
-            gravity = Gravity.CENTER
-        })
-        card.addView(TextView(this).apply {
-            text = "Select Refresh in the top right and choose Allow when prompted."
-            textSize = 14f
-            setTextColor(0xFF71717A.toInt())
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
-        })
-        list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        renderedRows.clear()
+        heroSection.visibility = View.GONE
+        scroll.visibility = View.INVISIBLE
+        emptyStateTitle.text = "Allow media access to browse /sdcard/Movies"
+        emptyStateSubtitle.text = "Select Refresh in the top right and choose Allow when prompted."
+        emptyStateView.visibility = View.VISIBLE
+        sortButton.nextFocusDownId = View.NO_ID
+        refreshButton.nextFocusDownId = View.NO_ID
         refreshButton.requestFocus()
     }
 
@@ -2052,6 +2061,8 @@ class MainActivity : Activity() {
             selectedIndex = 0
             focusedRowPath = null
             heroSection.visibility = View.GONE
+            emptyStateTitle.text = "No videos in /sdcard/Movies"
+            emptyStateSubtitle.text = "Copy video files into the Movies folder and press Refresh."
             emptyStateView.visibility = View.VISIBLE
             scroll.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
@@ -2074,9 +2085,9 @@ class MainActivity : Activity() {
             renderedRows.add(ref)
             val lp = LinearLayout.LayoutParams(
                 ref.cardView.layoutParams.width,
-                dp(198)
+                dp(180)
             ).apply {
-                if (index < items.lastIndex) rightMargin = dp(16)
+                if (index < items.lastIndex) rightMargin = dp(14)
             }
             list.addView(ref.cardView, lp)
         }
@@ -2152,10 +2163,7 @@ class MainActivity : Activity() {
         updateHeroFor(item)
         val meta = videoMetaCache[cacheKey(item)]
         val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
-        if (forceBackdrop) {
-            currentBackdropFile = null
-        }
-        scheduleBackdropFor(item, dur)
+        scheduleBackdropFor(item, dur, force = forceBackdrop)
         val ambient = meta?.ambientColor ?: 0
         if (ambient != 0) {
             scheduleAmbientColor(ambient)
@@ -2163,6 +2171,7 @@ class MainActivity : Activity() {
             scheduleAmbientColor(0)
         }
         setFocusedEndTime(item.path, heroEndsAt, dur)
+        updatePosterSelectionBorders()
         rebuildRowFocusChain()
     }
 
@@ -2291,11 +2300,11 @@ class MainActivity : Activity() {
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
         val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
         val hasPosterMode = cachedTmdb != null && cachedTmdb.matched && cachedTmdb.posterFile.isNotEmpty()
-        val cardWidth = if (hasPosterMode) dp(132) else dp(224)
+        val cardWidth = if (hasPosterMode) dp(120) else dp(208)
 
         val card = FrameLayout(this).apply {
             id = View.generateViewId()
-            layoutParams = LinearLayout.LayoutParams(cardWidth, dp(198))
+            layoutParams = LinearLayout.LayoutParams(cardWidth, dp(180))
             isFocusable = true
             isFocusableInTouchMode = true
             background = GradientDrawable().apply {
@@ -2370,7 +2379,7 @@ class MainActivity : Activity() {
         if (hasPosterMode) {
             inner.addView(artWrap, LinearLayout.LayoutParams(-1, -1))
         } else {
-            inner.addView(artWrap, LinearLayout.LayoutParams(-1, dp(126)))
+            inner.addView(artWrap, LinearLayout.LayoutParams(-1, dp(117)))
             inner.addView(fallbackFooter, LinearLayout.LayoutParams(-1, 0, 1f))
         }
         card.addView(inner, FrameLayout.LayoutParams(-1, -1))
@@ -2395,7 +2404,7 @@ class MainActivity : Activity() {
 
         card.setOnClickListener { openInTclPlayer(item) }
         card.setOnFocusChangeListener { v, focused ->
-            borderView.background = thumbBorderDrawable(focused = focused)
+            borderView.background = thumbBorderDrawable(focused = focused, selected = index == selectedIndex)
             animateFocus(v, focused, targetScale = 1.07f, focusedElevationDp = 12)
             if (focused) {
                 selectItem(index)
@@ -2423,11 +2432,14 @@ class MainActivity : Activity() {
             ref.fallbackFooter.visibility = View.GONE
             ref.artWrap.layoutParams = LinearLayout.LayoutParams(-1, -1)
             val lp = ref.cardView.layoutParams as? LinearLayout.LayoutParams
-            if (lp != null && lp.width != dp(132)) {
-                lp.width = dp(132)
+            if (lp != null && lp.width != dp(120)) {
+                lp.width = dp(120)
                 ref.cardView.layoutParams = lp
             }
             inner.requestLayout()
+            if (ref.cardView.hasFocus()) {
+                ensureVisibleWithMargin(ref.cardView)
+            }
         }
         if (activePreviewThumb === ref.previewThumb) {
             activeBaseBitmap = bitmap
@@ -2631,8 +2643,8 @@ class MainActivity : Activity() {
 
         if (!needsArtLoad && !needsNetworkLookup) return
 
-        val posterW = dp(264)
-        val posterH = dp(396)
+        val posterW = dp(240)
+        val posterH = dp(360)
         tmdbExecutor.execute {
             if (generation != scanGeneration.get() || isFinishing || isDestroyed) return@execute
 
@@ -3022,7 +3034,7 @@ class MainActivity : Activity() {
             minWidth = dp(104)
             gravity = Gravity.CENTER
         }
-        val playBtn = makeActionButton("Play", role = ButtonRole.PRIMARY) {
+        val playBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY) {
             dialog.dismiss()
             openInTclPlayer(item)
         }.apply {
@@ -3078,15 +3090,12 @@ class MainActivity : Activity() {
         val metaForDel = videoMetaCache[cacheKey(item)]
         val durForDel = if (item.durationMs > 0L) item.durationMs else metaForDel?.durationMs ?: 0L
         val tmdbForDel = lookupTmdbEntry(item, durForDel)
+        val isTvDel = tmdbForDel != null && tmdbForDel.matched && tmdbForDel.mediaType == "tv"
         val shownTitle = if (tmdbForDel != null && tmdbForDel.matched && tmdbForDel.displayTitle.isNotEmpty()) {
-            if (tmdbForDel.mediaType == "tv") {
+            if (isTvDel) {
                 val baseShow = tmdbForDel.showName.ifEmpty { tmdbForDel.displayTitle }
-                val epLabel = TmdbMetadataStore.formatEpisodeLabel(
-                    tmdbForDel.seasonNumber,
-                    tmdbForDel.episodeNumber,
-                    tmdbForDel.episodeTitle
-                )
-                if (epLabel.isNotEmpty()) "$baseShow — $epLabel" else baseShow
+                val epBase = TmdbMetadataStore.formatEpisodeLabel(tmdbForDel.seasonNumber, tmdbForDel.episodeNumber)
+                if (epBase.isNotEmpty()) "$baseShow — $epBase" else baseShow
             } else if (tmdbForDel.year > 0) {
                 "${tmdbForDel.displayTitle} (${tmdbForDel.year})"
             } else {
@@ -3102,10 +3111,21 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         })
 
+        if (isTvDel && tmdbForDel!!.episodeTitle.isNotEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = tmdbForDel.episodeTitle
+                textSize = 13f
+                setTextColor(0xFFFDE68A.toInt())
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+
         if (shownTitle != item.name.substringBeforeLast('.', item.name)) {
             panel.addView(TextView(this).apply {
                 text = item.name
-                textSize = 12.5f
+                textSize = 12f
                 setTextColor(0xFF71717A.toInt())
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.MIDDLE
@@ -3251,7 +3271,7 @@ class MainActivity : Activity() {
                         bgBackdropCache.remove(oldEntry.artworkFile)
                         tmdbArtCache.remove(oldEntry.artworkFile)
                         if (currentBackdropFile == oldEntry.artworkFile) {
-                            scheduleBackdropFor(null, 0L)
+                            scheduleBackdropFor(null, 0L, force = true)
                         }
                     }
                     if (oldEntry.posterFile.isNotEmpty()) {
@@ -3640,7 +3660,7 @@ class MainActivity : Activity() {
         return Color.rgb(r, g, b)
     }
 
-    private fun scheduleBackdropFor(item: VideoItem?, durationMs: Long) {
+    private fun scheduleBackdropFor(item: VideoItem?, durationMs: Long, force: Boolean = false) {
         if (!::ambientBackdropBack.isInitialized || !::ambientBackdropFront.isInitialized) return
         val entry = if (item != null) lookupTmdbEntry(item, durationMs) else null
         val backdropFile = if (entry != null && entry.matched && entry.isBackdrop && entry.artworkFile.isNotEmpty()) {
@@ -3648,7 +3668,9 @@ class MainActivity : Activity() {
         } else {
             null
         }
-        if (backdropFile == currentBackdropFile) return
+        val hasVisibleBackdrop = ambientBackdropBack.drawable != null && ambientBackdropBack.alpha > 0f
+        if (!force && backdropFile == currentBackdropFile) return
+        if (force && backdropFile == null && !hasVisibleBackdrop && currentBackdropFile == null) return
         val gen = backdropGeneration.incrementAndGet()
 
         if (backdropFile == null) {

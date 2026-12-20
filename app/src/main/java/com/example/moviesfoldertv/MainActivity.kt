@@ -1134,6 +1134,21 @@ class MainActivity : Activity() {
         return episodes[idx + 1].first
     }
 
+    private fun clearLastPlayedIfMatches(path: String, tmdbId: Int) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        var changed = false
+        if (prefs.getString(KEY_LAST_PLAYED_PATH, null) == path) {
+            editor.remove(KEY_LAST_PLAYED_PATH)
+            changed = true
+        }
+        if (tmdbId > 0 && prefs.getString("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId", null) == path) {
+            editor.remove("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId")
+            changed = true
+        }
+        if (changed) editor.apply()
+    }
+
     private fun lookupTmdbEntry(item: VideoItem, durationMs: Long): TmdbMetadataStore.TmdbEntry? {
         if (!::tmdbStore.isInitialized) return null
         val key = tmdbStore.cacheKeyFor(item.name, item.sizeBytes, durationMs)

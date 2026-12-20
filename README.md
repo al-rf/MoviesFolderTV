@@ -1,6 +1,9 @@
-# Movies TV app v3.4
+# Movies TV app v3.4.1
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.4.1 changes (build fix)
+- Restored the missing `loadVideoThumbnail`, `setRetrieverSource`, and `detectSubtitles` helpers (with sidecar subtitle matching in the movie folder and `Subs/` / `Subtitles/` subfolders plus fallback to `hasEmbeddedSubtitles`) and added `import android.media.ThumbnailUtils`.
 
 ## v3.4 changes (consistency & UX polish)
 

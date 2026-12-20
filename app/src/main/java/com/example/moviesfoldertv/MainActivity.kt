@@ -23,6 +23,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -272,6 +273,9 @@ class MainActivity : Activity() {
             "m4v", "mpg", "mpeg", "ts", "m2ts", "3gp", "vob", "ogv"
         )
         private val MP4_EXTENSIONS = setOf("mp4", "m4v", "mov", "3gp", "f4v")
+        private val SUBTITLE_EXTENSIONS = setOf(
+            "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "ttml", "dfxp"
+        )
         private val CHAPTER_TEXT_REGEX = Regex(
             """^(chapter|ch\.?|scene|part|title|track|act|intro|outro)\s*[-:#.]?\s*(\d+|[ivx]+)?$""",
             RegexOption.IGNORE_CASE
@@ -2458,6 +2462,77 @@ class MainActivity : Activity() {
     }
 
     private fun cacheKey(item: VideoItem): String = "${item.path}:${item.sizeBytes}:${item.modifiedMs}"
+
+    private fun loadVideoThumbnail(item: VideoItem, targetW: Int, targetH: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && item.uri != null) {
+            try {
+                val bm = contentResolver.loadThumbnail(item.uri, Size(targetW, targetH), null)
+                return scaleDownIfLarge(bm, targetW, targetH)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            val bm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ThumbnailUtils.createVideoThumbnail(File(item.path), Size(targetW, targetH), null)
+            } else {
+                @Suppress("DEPRECATION")
+                ThumbnailUtils.createVideoThumbnail(item.path, MediaStore.Video.Thumbnails.MINI_KIND)
+            }
+            if (bm != null) return scaleDownIfLarge(bm, targetW, targetH)
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun setRetrieverSource(retriever: MediaMetadataRetriever, item: VideoItem) {
+        if (item.uri != null) {
+            try {
+                retriever.setDataSource(this, item.uri)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        retriever.setDataSource(item.path)
+    }
+
+    private fun detectSubtitles(item: VideoItem): Boolean {
+        val videoFile = File(item.path)
+        val parent = videoFile.parentFile
+        if (parent != null && parent.exists() && parent.isDirectory) {
+            val baseName = videoFile.nameWithoutExtension.lowercase(Locale.US)
+            if (hasMatchingSidecarSubtitle(parent, baseName)) return true
+            for (subDirName in listOf("Subs", "subs", "Subtitles", "subtitles")) {
+                val subDir = File(parent, subDirName)
+                if (subDir.exists() && subDir.isDirectory && hasMatchingSidecarSubtitle(subDir, baseName)) {
+                    return true
+                }
+            }
+        }
+        return hasEmbeddedSubtitles(item.path)
+    }
+
+    private fun hasMatchingSidecarSubtitle(dir: File, videoBaseLower: String): Boolean {
+        val entries = try {
+            dir.listFiles()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        for (f in entries) {
+            if (!f.isFile || f.name.startsWith(".")) continue
+            val ext = f.extension.lowercase(Locale.US)
+            if (ext !in SUBTITLE_EXTENSIONS) continue
+            val subBase = f.nameWithoutExtension.lowercase(Locale.US)
+            if (subBase == videoBaseLower ||
+                subBase.startsWith("$videoBaseLower.") ||
+                subBase.startsWith("${videoBaseLower}_") ||
+                subBase.startsWith("${videoBaseLower}-")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
 
     private fun loadThumbnailAndMetaAsync(
         ref: PosterCardRef,

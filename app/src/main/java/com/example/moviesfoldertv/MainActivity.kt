@@ -4898,17 +4898,16 @@ class MainActivity : Activity() {
             }
         }
 
-        val autoNextBtn = makeActionButton(
+        lateinit var autoNextBtn: TextView
+        autoNextBtn = makeActionButton(
             if (isAutoPlayNextEnabled()) "Auto-play next: On" else "Auto-play next: Off",
             role = ButtonRole.SECONDARY
         ) {
             val nextVal = !isAutoPlayNextEnabled()
             setAutoPlayNextEnabled(nextVal)
-            (activeDialog?.findViewWithTag<TextView>("auto_next_btn"))?.text =
-                if (nextVal) "Auto-play next: On" else "Auto-play next: Off"
+            autoNextBtn.text = if (nextVal) "Auto-play next: On" else "Auto-play next: Off"
         }.apply {
             id = View.generateViewId()
-            tag = "auto_next_btn"
             minWidth = dp(164)
             textSize = 12.5f
             gravity = Gravity.CENTER

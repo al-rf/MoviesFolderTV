@@ -9,9 +9,11 @@ import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.RecoverableSecurityException
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -33,6 +35,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.os.StrictMode
+import android.os.storage.StorageManager
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.format.DateFormat
@@ -75,6 +78,14 @@ class MainActivity : Activity() {
         val primaryItem: VideoItem
     )
 
+    private data class StorageSource(
+        val root: File,
+        val moviesDir: File,
+        val isRemovable: Boolean,
+        val label: String,
+        val volumeName: String?
+    )
+
     private data class VideoItem(
         val uri: Uri?,
         val name: String,
@@ -85,7 +96,10 @@ class MainActivity : Activity() {
         val modifiedMs: Long,
         val durationMs: Long,
         val widthPx: Int,
-        val heightPx: Int
+        val heightPx: Int,
+        val isRemovable: Boolean = false,
+        val volumeRoot: String = "",
+        val sourceLabel: String = "Internal"
     )
 
     private data class VideoMeta(
@@ -120,7 +134,16 @@ class MainActivity : Activity() {
         val otherBytes: Long,
         val freeBytes: Long,
         val usedPercent: Int,
-        val available: Boolean
+        val available: Boolean,
+        val usbAvailable: Boolean = false,
+        val usbMovieBytes: Long = 0L,
+        val usbTotalBytes: Long = 0L,
+        val usbUsedBytes: Long = 0L,
+        val usbOtherBytes: Long = 0L,
+        val usbFreeBytes: Long = 0L,
+        val usbUsedPercent: Int = 0,
+        val usbLabel: String = "USB",
+        val usbRoot: String = ""
     )
 
     private lateinit var header: LinearLayout
@@ -157,6 +180,37 @@ class MainActivity : Activity() {
     private lateinit var storageMoviesSegment: View
     private lateinit var storageOtherSegment: View
     private lateinit var storageFreeSegment: View
+    private lateinit var storageUsbSection: LinearLayout
+    private lateinit var storageUsbLabelText: TextView
+    private lateinit var storageUsbMoviesDot: View
+    private lateinit var storageUsbMoviesText: TextView
+    private lateinit var storageUsbOtherText: TextView
+    private lateinit var storageUsbFreeText: TextView
+    private lateinit var storageUsbMoviesSegment: View
+    private lateinit var storageUsbOtherSegment: View
+    private lateinit var storageUsbFreeSegment: View
+    private var usbReceiverRegistered = false
+    private val usbMountReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (isFinishing || isDestroyed) return
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_MEDIA_MOUNTED ||
+                action == Intent.ACTION_MEDIA_UNMOUNTED ||
+                action == Intent.ACTION_MEDIA_EJECT ||
+                action == Intent.ACTION_MEDIA_REMOVED ||
+                action == Intent.ACTION_MEDIA_BAD_REMOVAL
+            ) {
+                if (hasReadPermission()) {
+                    mainHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && hasReadPermission()) {
+                            startFolderWatchers()
+                            loadMoviesAsync(preserveFocus = true, forceRebuild = true)
+                        }
+                    }, if (action == Intent.ACTION_MEDIA_MOUNTED) 900L else 250L)
+                }
+            }
+        }
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -337,7 +391,29 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         tmdbStore = TmdbMetadataStore(applicationContext)
         buildScreen()
+        registerUsbMountReceiver()
         requestPermissionsOrScan()
+    }
+
+    private fun registerUsbMountReceiver() {
+        if (usbReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(usbMountReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(usbMountReceiver, filter)
+            }
+            usbReceiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -404,6 +480,13 @@ class MainActivity : Activity() {
         ambientGeneration.incrementAndGet()
         backdropGeneration.incrementAndGet()
         stopFolderWatchers()
+        if (usbReceiverRegistered) {
+            try {
+                unregisterReceiver(usbMountReceiver)
+            } catch (_: Exception) {
+            }
+            usbReceiverRegistered = false
+        }
         stopHoverPreview()
         activeDialog?.dismiss()
         activeDialog = null
@@ -578,7 +661,79 @@ class MainActivity : Activity() {
         segmentedTrack.addView(storageOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
         segmentedTrack.addView(storageFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
         storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(5) })
-        header.addView(storageWidget, LinearLayout.LayoutParams(dp(344), -2))
+
+        storageUsbSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        val usbLabelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        storageUsbLabelText = TextView(this).apply {
+            text = "USB"
+            textSize = 10f
+            letterSpacing = 0.04f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFA1A1AA.toInt())
+        }
+        storageUsbMoviesDot = View(this).apply { background = dotDrawable(ACCENT_GOLD) }
+        storageUsbMoviesText = TextView(this).apply {
+            text = "Movies —"
+            textSize = 10.5f
+            maxLines = 1
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFFDE68A.toInt())
+        }
+        val usbOtherDot = View(this).apply { background = dotDrawable(COLOR_OTHER_BLUE) }
+        storageUsbOtherText = TextView(this).apply {
+            text = "Other —"
+            textSize = 10.5f
+            maxLines = 1
+            setTextColor(0xFF93C5FD.toInt())
+        }
+        storageUsbFreeText = TextView(this).apply {
+            text = ""
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xFFE4E4E7.toInt())
+            gravity = Gravity.END
+        }
+        usbLabelRow.addView(storageUsbLabelText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(7) })
+        usbLabelRow.addView(storageUsbMoviesDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply { rightMargin = dp(4) })
+        usbLabelRow.addView(storageUsbMoviesText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+        usbLabelRow.addView(usbOtherDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply { rightMargin = dp(4) })
+        usbLabelRow.addView(storageUsbOtherText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+        usbLabelRow.addView(storageUsbFreeText, LinearLayout.LayoutParams(0, -2, 1f))
+        storageUsbSection.addView(usbLabelRow, LinearLayout.LayoutParams(-1, -2))
+
+        val usbTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(3).toFloat()
+                setColor(0x66202026)
+            }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(3).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
+        storageUsbMoviesSegment = View(this).apply { setBackgroundColor(ACCENT_GOLD) }
+        storageUsbOtherSegment = View(this).apply { setBackgroundColor(COLOR_OTHER_BLUE) }
+        storageUsbFreeSegment = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
+        usbTrack.addView(storageUsbMoviesSegment, LinearLayout.LayoutParams(0, -1, 0f))
+        usbTrack.addView(storageUsbOtherSegment, LinearLayout.LayoutParams(0, -1, 0f))
+        usbTrack.addView(storageUsbFreeSegment, LinearLayout.LayoutParams(0, -1, 1f))
+        storageUsbSection.addView(usbTrack, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(4) })
+        storageWidget.addView(storageUsbSection, LinearLayout.LayoutParams(-1, -2))
+
+        header.addView(storageWidget, LinearLayout.LayoutParams(dp(360), -2))
 
         refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
             scanAndRefresh(preserveFocus = false)
@@ -1185,6 +1340,108 @@ class MainActivity : Activity() {
     }
 
     private fun moviesDirectory(): File = File(Environment.getExternalStorageDirectory(), "Movies")
+
+    private fun findMoviesSubdir(root: File): File {
+        val exact = File(root, "Movies")
+        if (exact.exists() && exact.isDirectory) return exact
+        val match = try {
+            root.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("Movies", ignoreCase = true) }
+        } catch (_: Exception) {
+            null
+        }
+        return match ?: exact
+    }
+
+    private fun discoverStorageSources(): List<StorageSource> {
+        val seenRoots = HashSet<String>()
+        val sources = mutableListOf<StorageSource>()
+
+        val internalRoot = Environment.getExternalStorageDirectory()
+        val internalCanonical = canonicalKey(internalRoot.absolutePath)
+        seenRoots.add(internalCanonical)
+        val internalVolName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.VOLUME_EXTERNAL_PRIMARY
+        } else null
+        sources.add(
+            StorageSource(
+                root = internalRoot,
+                moviesDir = findMoviesSubdir(internalRoot),
+                isRemovable = false,
+                label = "Internal",
+                volumeName = internalVolName
+            )
+        )
+
+        // Primary discovery: StorageManager removable mounted volumes (Android 12/API 30+ gives exact directory + MediaStore volumeName).
+        try {
+            val sm = getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            if (sm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                for (vol in sm.storageVolumes) {
+                    if (!vol.isRemovable) continue
+                    if (vol.state != Environment.MEDIA_MOUNTED) continue
+                    val volRoot: File? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        vol.directory
+                    } else {
+                        val uuid = vol.uuid
+                        if (!uuid.isNullOrBlank()) File("/storage/$uuid") else null
+                    }
+                    if (volRoot == null || !volRoot.exists() || !volRoot.isDirectory) continue
+                    val canon = canonicalKey(volRoot.absolutePath)
+                    if (!seenRoots.add(canon)) continue
+                    val volName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        vol.mediaStoreVolumeName
+                    } else {
+                        vol.uuid?.lowercase(Locale.US)
+                    }
+                    sources.add(
+                        StorageSource(
+                            root = volRoot,
+                            moviesDir = findMoviesSubdir(volRoot),
+                            isRemovable = true,
+                            label = "USB",
+                            volumeName = volName
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // Fallback discovery: app-specific external dirs walk up to volume root (covers older TV firmware).
+        try {
+            getExternalFilesDirs(null).forEach { appDir ->
+                if (appDir == null) return@forEach
+                val idx = appDir.absolutePath.indexOf("/Android/")
+                if (idx <= 0) return@forEach
+                val rootPath = appDir.absolutePath.substring(0, idx)
+                val volRoot = File(rootPath)
+                if (!volRoot.exists() || !volRoot.isDirectory || !volRoot.canRead()) return@forEach
+                val canon = canonicalKey(volRoot.absolutePath)
+                if (canon == internalCanonical || !seenRoots.add(canon)) return@forEach
+                val volName = volRoot.name.takeIf { it.isNotBlank() && it != "0" }?.lowercase(Locale.US)
+                sources.add(
+                    StorageSource(
+                        root = volRoot,
+                        moviesDir = findMoviesSubdir(volRoot),
+                        isRemovable = true,
+                        label = "USB",
+                        volumeName = volName
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+
+        return sources
+    }
+
+    private fun collectAllVideoFilesOnDisk(sources: List<StorageSource> = discoverStorageSources()): List<File> {
+        val all = mutableListOf<File>()
+        for (src in sources) {
+            all.addAll(collectVideoFilesOnDisk(src.moviesDir))
+        }
+        return all
+    }
 
     private fun collectVideoFilesOnDisk(dir: File): List<File> {
         if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return emptyList()
@@ -1902,10 +2159,11 @@ class MainActivity : Activity() {
         forceTmdbRetry = true
         refreshButton.isEnabled = false
         refreshButton.alpha = 0.65f
-        subtitle.text = "Scanning /sdcard/Movies…"
+        val hasUsbNow = discoverStorageSources().any { it.isRemovable }
+        subtitle.text = if (hasUsbNow) "Scanning internal & USB…" else "Scanning /sdcard/Movies…"
 
         ioExecutor.execute {
-            val files = collectVideoFilesOnDisk(moviesDirectory())
+            val files = collectAllVideoFilesOnDisk()
             if (files.isEmpty()) {
                 mainHandler.post {
                     finishRefresh(preserveFocus)
@@ -1962,11 +2220,9 @@ class MainActivity : Activity() {
     }
 
     private fun queryMovies(): List<VideoItem> {
-        val dir = moviesDirectory()
-        val moviesPrefix = dir.absolutePath.trimEnd('/') + "/"
+        val sources = discoverStorageSources()
         val itemsByCanonicalPath = LinkedHashMap<String, VideoItem>()
 
-        val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         val projection = mutableListOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
@@ -1982,87 +2238,103 @@ class MainActivity : Activity() {
             projection.add(MediaStore.Video.Media.RELATIVE_PATH)
         }
 
-        val selection: String
-        val selectionArgs: Array<String>
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection = "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
-            selectionArgs = arrayOf("Movies/%")
-        } else {
-            @Suppress("DEPRECATION")
-            selection = "${MediaStore.Video.Media.DATA} LIKE ?"
-            selectionArgs = arrayOf("$moviesPrefix%")
-        }
+        for (source in sources) {
+            val dir = source.moviesDir
+            val moviesPrefix = dir.absolutePath.trimEnd('/') + "/"
+            val collection: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !source.volumeName.isNullOrBlank()) {
+                try {
+                    MediaStore.Video.Media.getContentUri(source.volumeName)
+                } catch (_: Exception) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+            } else {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
 
-        try {
-            contentResolver.query(
-                collection,
-                projection.toTypedArray(),
-                selection,
-                selectionArgs,
-                "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE ASC"
-            )?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-                val mimeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
-                val pathCol = c.getColumnIndex(MediaStore.Video.Media.DATA)
-                val sizeCol = c.getColumnIndex(MediaStore.Video.Media.SIZE)
-                val modCol = c.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
-                val durCol = c.getColumnIndex(MediaStore.Video.Media.DURATION)
-                val widthCol = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
-                val heightCol = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+            val selection: String
+            val selectionArgs: Array<String>
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !source.volumeName.isNullOrBlank()) {
+                selection = "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+                selectionArgs = arrayOf("Movies/%")
+            } else {
+                @Suppress("DEPRECATION")
+                selection = "${MediaStore.Video.Media.DATA} LIKE ?"
+                selectionArgs = arrayOf("$moviesPrefix%")
+            }
 
-                while (c.moveToNext()) {
-                    val uri = ContentUris.withAppendedId(collection, c.getLong(idCol))
-                    val name = c.getString(nameCol) ?: "Video"
-                    val mime = c.getString(mimeCol) ?: guessMimeType(name)
-                    val rawPath = if (pathCol >= 0) c.getString(pathCol) else null
-                    val actualPath = rawPath ?: File(dir, name).absolutePath
-                    val file = File(actualPath)
-                    if (rawPath != null && !file.exists()) continue
-                    if (file.exists() && file.name.startsWith(".")) continue
+            try {
+                contentResolver.query(
+                    collection,
+                    projection.toTypedArray(),
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE ASC"
+                )?.use { c ->
+                    val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                    val mimeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
+                    val pathCol = c.getColumnIndex(MediaStore.Video.Media.DATA)
+                    val sizeCol = c.getColumnIndex(MediaStore.Video.Media.SIZE)
+                    val modCol = c.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+                    val durCol = c.getColumnIndex(MediaStore.Video.Media.DURATION)
+                    val widthCol = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
+                    val heightCol = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
 
-                    val sizeFromStore = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
-                    val sizeBytes = if (sizeFromStore > 0L) sizeFromStore else file.length().coerceAtLeast(0L)
-                    val modSec = if (modCol >= 0) c.getLong(modCol) else 0L
-                    val fileModMs = if (file.exists()) file.lastModified() else 0L
-                    val modifiedMs = maxOf(modSec * 1000L, fileModMs)
-                    val durationMs = if (durCol >= 0) c.getLong(durCol).coerceAtLeast(0L) else 0L
-                    val widthPx = if (widthCol >= 0) c.getInt(widthCol).coerceAtLeast(0) else 0
-                    val heightPx = if (heightCol >= 0) c.getInt(heightCol).coerceAtLeast(0) else 0
-                    val key = canonicalKey(actualPath)
+                    while (c.moveToNext()) {
+                        val uri = ContentUris.withAppendedId(collection, c.getLong(idCol))
+                        val name = c.getString(nameCol) ?: "Video"
+                        val mime = c.getString(mimeCol) ?: guessMimeType(name)
+                        val rawPath = if (pathCol >= 0) c.getString(pathCol) else null
+                        val actualPath = rawPath ?: File(dir, name).absolutePath
+                        val file = File(actualPath)
+                        if (rawPath != null && !file.exists()) continue
+                        if (file.exists() && file.name.startsWith(".")) continue
+                        val key = canonicalKey(actualPath)
+                        itemsByCanonicalPath[key] = VideoItem(
+                            uri = uri,
+                            name = name,
+                            cleanTitle = cleanMovieTitle(name),
+                            mime = mime,
+                            path = actualPath,
+                            sizeBytes = (if (sizeCol >= 0) c.getLong(sizeCol) else 0L).let {
+                                if (it > 0L) it else file.length().coerceAtLeast(0L)
+                            },
+                            modifiedMs = maxOf(
+                                (if (modCol >= 0) c.getLong(modCol) else 0L) * 1000L,
+                                if (file.exists()) file.lastModified() else 0L
+                            ),
+                            durationMs = if (durCol >= 0) c.getLong(durCol).coerceAtLeast(0L) else 0L,
+                            widthPx = if (widthCol >= 0) c.getInt(widthCol).coerceAtLeast(0) else 0,
+                            heightPx = if (heightCol >= 0) c.getInt(heightCol).coerceAtLeast(0) else 0,
+                            isRemovable = source.isRemovable,
+                            volumeRoot = source.root.absolutePath,
+                            sourceLabel = source.label
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to direct disk scan below if MediaStore query fails for this volume.
+            }
+
+            for (file in collectVideoFilesOnDisk(dir)) {
+                val key = canonicalKey(file.absolutePath)
+                if (!itemsByCanonicalPath.containsKey(key)) {
                     itemsByCanonicalPath[key] = VideoItem(
-                        uri = uri,
-                        name = name,
-                        cleanTitle = cleanMovieTitle(name),
-                        mime = mime,
-                        path = actualPath,
-                        sizeBytes = sizeBytes,
-                        modifiedMs = modifiedMs,
-                        durationMs = durationMs,
-                        widthPx = widthPx,
-                        heightPx = heightPx
+                        uri = null,
+                        name = file.name,
+                        cleanTitle = cleanMovieTitle(file.name),
+                        mime = guessMimeType(file.name),
+                        path = file.absolutePath,
+                        sizeBytes = file.length().coerceAtLeast(0L),
+                        modifiedMs = file.lastModified(),
+                        durationMs = 0L,
+                        widthPx = 0,
+                        heightPx = 0,
+                        isRemovable = source.isRemovable,
+                        volumeRoot = source.root.absolutePath,
+                        sourceLabel = source.label
                     )
                 }
-            }
-        } catch (_: Exception) {
-            // Fall through to direct disk scan below if MediaStore query fails.
-        }
-
-        for (file in collectVideoFilesOnDisk(dir)) {
-            val key = canonicalKey(file.absolutePath)
-            if (!itemsByCanonicalPath.containsKey(key)) {
-                itemsByCanonicalPath[key] = VideoItem(
-                    uri = null,
-                    name = file.name,
-                    cleanTitle = cleanMovieTitle(file.name),
-                    mime = guessMimeType(file.name),
-                    path = file.absolutePath,
-                    sizeBytes = file.length().coerceAtLeast(0L),
-                    modifiedMs = file.lastModified(),
-                    durationMs = 0L,
-                    widthPx = 0,
-                    heightPx = 0
-                )
             }
         }
 
@@ -2083,22 +2355,81 @@ class MainActivity : Activity() {
     }
 
     private fun readStorageSnapshot(items: List<VideoItem>): StorageSnapshot {
-        val movieBytes = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val sources = discoverStorageSources()
+        val internalMovieBytes = items.filter { !it.isRemovable }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val usbMovieBytes = items.filter { it.isRemovable }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val usbSource = sources.firstOrNull { it.isRemovable }
+
+        var usbAvail = false
+        var usbTotal = 0L
+        var usbFree = 0L
+        var usbUsed = 0L
+        var usbOther = 0L
+        var usbPct = 0
+        if (usbSource != null) {
+            try {
+                val uStats = StatFs(usbSource.root.absolutePath)
+                usbTotal = uStats.totalBytes.coerceAtLeast(0L)
+                usbFree = uStats.availableBytes.coerceIn(0L, usbTotal)
+                usbUsed = (usbTotal - usbFree).coerceAtLeast(0L)
+                val clampedUsbMovies = usbMovieBytes.coerceIn(0L, usbUsed)
+                usbOther = (usbUsed - clampedUsbMovies).coerceAtLeast(0L)
+                usbPct = if (usbTotal > 0L) {
+                    ((usbUsed.toDouble() / usbTotal.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                } else 0
+                usbAvail = usbTotal > 0L
+            } catch (_: Exception) {
+                usbAvail = false
+            }
+        }
+
         return try {
             val stats = StatFs(Environment.getExternalStorageDirectory().absolutePath)
             val total = stats.totalBytes.coerceAtLeast(0L)
             val free = stats.availableBytes.coerceIn(0L, total)
             val used = (total - free).coerceAtLeast(0L)
-            val clampedMovieBytes = movieBytes.coerceIn(0L, used)
+            val clampedMovieBytes = internalMovieBytes.coerceIn(0L, used)
             val otherBytes = (used - clampedMovieBytes).coerceAtLeast(0L)
             val usedPercent = if (total > 0L) {
                 ((used.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
-            } else {
-                0
-            }
-            StorageSnapshot(movieBytes, total, used, otherBytes, free, usedPercent, available = true)
+            } else 0
+            StorageSnapshot(
+                movieBytes = internalMovieBytes,
+                totalBytes = total,
+                usedBytes = used,
+                otherBytes = otherBytes,
+                freeBytes = free,
+                usedPercent = usedPercent,
+                available = true,
+                usbAvailable = usbAvail,
+                usbMovieBytes = usbMovieBytes,
+                usbTotalBytes = usbTotal,
+                usbUsedBytes = usbUsed,
+                usbOtherBytes = usbOther,
+                usbFreeBytes = usbFree,
+                usbUsedPercent = usbPct,
+                usbLabel = usbSource?.label ?: "USB",
+                usbRoot = usbSource?.root?.absolutePath ?: ""
+            )
         } catch (_: Exception) {
-            StorageSnapshot(movieBytes, 0L, 0L, 0L, 0L, 0, available = false)
+            StorageSnapshot(
+                movieBytes = internalMovieBytes,
+                totalBytes = 0L,
+                usedBytes = 0L,
+                otherBytes = 0L,
+                freeBytes = 0L,
+                usedPercent = 0,
+                available = false,
+                usbAvailable = usbAvail,
+                usbMovieBytes = usbMovieBytes,
+                usbTotalBytes = usbTotal,
+                usbUsedBytes = usbUsed,
+                usbOtherBytes = usbOther,
+                usbFreeBytes = usbFree,
+                usbUsedPercent = usbPct,
+                usbLabel = usbSource?.label ?: "USB",
+                usbRoot = usbSource?.root?.absolutePath ?: ""
+            )
         }
     }
 
@@ -2112,13 +2443,14 @@ class MainActivity : Activity() {
         if (storage.available && storage.totalBytes > 0L) {
             val isCriticallyLow = storage.freeBytes < LOW_SPACE_BYTES || storage.usedPercent >= 90
             val isWarnLow = storage.freeBytes < WARN_SPACE_BYTES || storage.usedPercent >= 80
-            storageMoviesText.text = "Movies ${formatBytes(storage.movieBytes)}"
+            val intPrefix = if (storage.usbAvailable) "Int · " else ""
+            storageMoviesText.text = "${intPrefix}Movies ${formatBytes(storage.movieBytes)}"
             storageOtherText.text = "Other ${formatBytes(storage.otherBytes)}"
             val moviesAccent = if (isCriticallyLow) ACCENT_CRIMSON else ACCENT_GOLD
             storageFreeText.text = if (isCriticallyLow) {
                 "Low · ${formatBytes(storage.freeBytes)} free"
             } else {
-                "${formatBytes(storage.freeBytes)} free / ${formatBytes(storage.totalBytes)}"
+                "${formatBytes(storage.freeBytes)} free"
             }
             storageFreeText.setTextColor(
                 when {
@@ -2147,13 +2479,53 @@ class MainActivity : Activity() {
             setSegmentWeight(storageOtherSegment, 0f)
             setSegmentWeight(storageFreeSegment, 1f)
         }
+
+        if (storage.usbAvailable && storage.usbTotalBytes > 0L) {
+            storageUsbSection.visibility = View.VISIBLE
+            val usbCrit = storage.usbFreeBytes < LOW_SPACE_BYTES || storage.usbUsedPercent >= 90
+            val usbWarn = storage.usbFreeBytes < WARN_SPACE_BYTES || storage.usbUsedPercent >= 80
+            val usbAccent = if (usbCrit) ACCENT_CRIMSON else ACCENT_GOLD
+            storageUsbLabelText.text = storage.usbLabel.uppercase(Locale.US)
+            storageUsbMoviesText.text = "Movies ${formatBytes(storage.usbMovieBytes)}"
+            storageUsbOtherText.text = "Other ${formatBytes(storage.usbOtherBytes)}"
+            storageUsbFreeText.text = if (usbCrit) {
+                "Low · ${formatBytes(storage.usbFreeBytes)} free"
+            } else {
+                "${formatBytes(storage.usbFreeBytes)} free"
+            }
+            storageUsbFreeText.setTextColor(
+                when {
+                    usbCrit -> 0xFFFCA5A5.toInt()
+                    usbWarn -> 0xFFFCD34D.toInt()
+                    else -> 0xFFE4E4E7.toInt()
+                }
+            )
+            storageUsbMoviesDot.background = dotDrawable(usbAccent)
+            storageUsbMoviesText.setTextColor(if (usbCrit) 0xFFFCA5A5.toInt() else 0xFFFDE68A.toInt())
+            storageUsbMoviesSegment.setBackgroundColor(usbAccent)
+            val totalD = storage.usbTotalBytes.toDouble()
+            setSegmentWeight(storageUsbMoviesSegment, ((storage.usbMovieBytes.coerceIn(0L, storage.usbUsedBytes) / totalD) * 1000.0).toFloat())
+            setSegmentWeight(storageUsbOtherSegment, ((storage.usbOtherBytes / totalD) * 1000.0).toFloat())
+            setSegmentWeight(storageUsbFreeSegment, ((storage.usbFreeBytes / totalD) * 1000.0).toFloat().coerceAtLeast(0f))
+        } else {
+            storageUsbSection.visibility = View.GONE
+        }
     }
 
     private fun updateSubtitle(count: Int) {
-        subtitle.text = when (count) {
-            0 -> "/sdcard/Movies  ·  Empty"
-            1 -> "/sdcard/Movies  ·  1 file"
-            else -> "/sdcard/Movies  ·  $count files"
+        val hasUsb = latestStorage.usbAvailable
+        subtitle.text = if (hasUsb) {
+            when (count) {
+                0 -> "Internal & USB  ·  Empty"
+                1 -> "Internal & USB  ·  1 file"
+                else -> "Internal & USB  ·  $count files"
+            }
+        } else {
+            when (count) {
+                0 -> "/sdcard/Movies  ·  Empty"
+                1 -> "/sdcard/Movies  ·  1 file"
+                else -> "/sdcard/Movies  ·  $count files"
+            }
         }
     }
 
@@ -2178,8 +2550,12 @@ class MainActivity : Activity() {
             selectedIndex = 0
             focusedRowPath = null
             heroSection.visibility = View.GONE
-            emptyStateTitle.text = "No videos in /sdcard/Movies"
-            emptyStateSubtitle.text = "Copy video files into the Movies folder and press Refresh."
+            emptyStateTitle.text = if (storage.usbAvailable) "No videos found" else "No videos in /sdcard/Movies"
+            emptyStateSubtitle.text = if (storage.usbAvailable) {
+                "Copy video files into Movies (internal or USB) and press Refresh."
+            } else {
+                "Copy video files into the Movies folder and press Refresh."
+            }
             emptyStateView.visibility = View.VISIBLE
             scroll.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
@@ -3327,8 +3703,12 @@ class MainActivity : Activity() {
             body.addView(credits)
         }
 
+        val infoFooterParts = mutableListOf(item.name, formatBytes(item.sizeBytes))
+        if (latestStorage.usbAvailable || item.isRemovable) {
+            infoFooterParts.add(item.sourceLabel)
+        }
         body.addView(TextView(this).apply {
-            text = "${item.name}   ·   ${formatBytes(item.sizeBytes)}"
+            text = infoFooterParts.joinToString("   ·   ")
             textSize = 11.5f
             setTextColor(0xFF71717A.toInt())
             maxLines = 1
@@ -3517,11 +3897,12 @@ class MainActivity : Activity() {
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(6), dp(24), dp(18))
+            setPadding(dp(18), dp(6), dp(18), dp(16))
         }
 
         val rowsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(8), dp(6))
             clipChildren = false
             clipToPadding = false
         }
@@ -3583,6 +3964,7 @@ class MainActivity : Activity() {
             val epOuter = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, dp(4), 0)
                 clipChildren = false
                 clipToPadding = false
             }
@@ -3619,8 +4001,8 @@ class MainActivity : Activity() {
             if (localThumb != null) {
                 thumbImg.setImageBitmap(localThumb)
             } else {
-                val thumbW = dp(120)
-                val thumbH = dp(68)
+                val thumbW = dp(112)
+                val thumbH = dp(63)
                 thumbnailExecutor.execute {
                     if (isFinishing || isDestroyed) return@execute
                     val loaded = loadVideoThumbnail(epItem, thumbW, thumbH) ?: return@execute
@@ -3641,22 +4023,6 @@ class MainActivity : Activity() {
                     intArrayOf(0x11000000, 0x88000000.toInt())
                 )
             }, FrameLayout.LayoutParams(-1, -1))
-
-            val playGlyph = TextView(this).apply {
-                text = "▶"
-                textSize = 16f
-                gravity = Gravity.CENTER
-                setTextColor(0xFF0B0B0D.toInt())
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(ACCENT_GOLD)
-                }
-                alpha = 0f
-            }
-            thumbBox.addView(
-                playGlyph,
-                FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
-            )
 
             val epBadgeText = if (seasonNum > 0 && episodeNum > 0) {
                 "S$seasonNum E$episodeNum"
@@ -3679,7 +4045,7 @@ class MainActivity : Activity() {
                 bottomMargin = dp(5)
             })
 
-            playCard.addView(thumbBox, LinearLayout.LayoutParams(dp(120), dp(68)).apply { rightMargin = dp(14) })
+            playCard.addView(thumbBox, LinearLayout.LayoutParams(dp(112), dp(63)).apply { rightMargin = dp(12) })
 
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -3734,6 +4100,7 @@ class MainActivity : Activity() {
             facts.add(formatBytes(epItem.sizeBytes))
             val res = formatResolution(epW, epH)
             if (res != null) facts.add(res)
+            if (latestStorage.usbAvailable || epItem.isRemovable) facts.add(epItem.sourceLabel)
             factsRow.addView(TextView(this).apply {
                 text = facts.joinToString("  ·  ")
                 textSize = 12f
@@ -3773,9 +4140,8 @@ class MainActivity : Activity() {
 
             playCard.setOnFocusChangeListener { v, focused ->
                 v.background = episodeCardBg(focused = focused, isLast = isLast)
-                playGlyph.animate().cancel()
-                playGlyph.animate().alpha(if (focused) 1f else 0f).setDuration(120L).start()
-                animateFocus(v, focused, targetScale = 1.015f, focusedElevationDp = 6)
+                // Crisp border & lift without scaling past dialog/scroll edges.
+                animateFocus(v, focused, targetScale = 1.0f, focusedElevationDp = 4)
             }
             playCard.setOnClickListener {
                 dialog.dismiss()
@@ -3866,7 +4232,11 @@ class MainActivity : Activity() {
             rowDelBtns[i].nextFocusDownId = if (i < rowDelBtns.lastIndex) rowDelBtns[i + 1].id else closeBtn.id
         }
 
-        val maxScrollH = (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(dp(200))
+        val screenH = resources.displayMetrics.heightPixels
+        val maxScrollH = minOf(
+            (screenH * 0.44f).toInt(),
+            (screenH - dp(248)).coerceAtLeast(dp(160))
+        ).coerceAtLeast(dp(160))
         val scrollLp = if (displayEntry.items.size > 3) {
             LinearLayout.LayoutParams(-1, maxScrollH)
         } else {
@@ -3877,7 +4247,7 @@ class MainActivity : Activity() {
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(14), 0, 0)
+            setPadding(dp(6), dp(12), dp(6), dp(2))
         }
         footer.addView(TextView(this).apply {
             text = "Select an episode to play"
@@ -3889,7 +4259,7 @@ class MainActivity : Activity() {
         panel.addView(body)
 
         dialog.setContentView(panel)
-        val targetW = minOf(dp(840), (resources.displayMetrics.widthPixels * 0.86f).toInt())
+        val targetW = minOf(dp(860), (resources.displayMetrics.widthPixels * 0.88f).toInt())
         dialog.window?.setLayout(targetW, LinearLayout.LayoutParams.WRAP_CONTENT)
         dialog.setOnDismissListener {
             if (activeDialog === dialog) {
@@ -3977,11 +4347,16 @@ class MainActivity : Activity() {
             })
         }
 
-        val spaceText = if (latestStorage.available) {
+        val spaceText = if (item.isRemovable && latestStorage.usbAvailable) {
+            val freeAfter = latestStorage.usbFreeBytes + item.sizeBytes.coerceAtLeast(0L)
+            "Frees ${formatBytes(item.sizeBytes)} on USB  ·  ${formatBytes(freeAfter)} free after delete"
+        } else if (!item.isRemovable && latestStorage.available) {
             val freeAfter = latestStorage.freeBytes + item.sizeBytes.coerceAtLeast(0L)
-            "Frees ${formatBytes(item.sizeBytes)}  ·  ${formatBytes(freeAfter)} free after delete"
+            val loc = if (latestStorage.usbAvailable) " on Internal" else ""
+            "Frees ${formatBytes(item.sizeBytes)}$loc  ·  ${formatBytes(freeAfter)} free after delete"
         } else {
-            "Frees ${formatBytes(item.sizeBytes)}"
+            val loc = if (item.isRemovable) " on USB" else ""
+            "Frees ${formatBytes(item.sizeBytes)}$loc"
         }
         panel.addView(TextView(this).apply {
             text = spaceText
@@ -4152,15 +4527,18 @@ class MainActivity : Activity() {
     private fun startFolderWatchers() {
         stopFolderWatchers()
         if (!hasReadPermission()) return
-        val rootDir = moviesDirectory()
-        if (!rootDir.exists() || !rootDir.isDirectory || !rootDir.canRead()) return
-
-        val dirsToWatch = mutableListOf(rootDir)
-        rootDir.listFiles()?.forEach { child ->
-            if (dirsToWatch.size < 5 && child.isDirectory && !child.name.startsWith(".") && child.canRead()) {
-                dirsToWatch.add(child)
+        val dirsToWatch = mutableListOf<File>()
+        for (src in discoverStorageSources()) {
+            val rootDir = src.moviesDir
+            if (!rootDir.exists() || !rootDir.isDirectory || !rootDir.canRead()) continue
+            if (dirsToWatch.size < 8) dirsToWatch.add(rootDir)
+            rootDir.listFiles()?.forEach { child ->
+                if (dirsToWatch.size < 8 && child.isDirectory && !child.name.startsWith(".") && child.canRead()) {
+                    dirsToWatch.add(child)
+                }
             }
         }
+        if (dirsToWatch.isEmpty()) return
 
         val mask = FileObserver.CREATE or
             FileObserver.CLOSE_WRITE or
@@ -4232,7 +4610,7 @@ class MainActivity : Activity() {
                 return@Runnable
             }
             ioExecutor.execute {
-                val diskFiles = collectVideoFilesOnDisk(moviesDirectory())
+                val diskFiles = collectAllVideoFilesOnDisk()
                 val currentSizes = HashMap<String, Long>(diskFiles.size)
                 var hasZeroByteNewFile = false
                 for (file in diskFiles) {

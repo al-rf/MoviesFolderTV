@@ -1,6 +1,10 @@
-# Movies TV app v3.6
+# Movies TV app v3.7
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.7 changes (Internal + USB storage, Episodes picker clipping & icon fix)
+- **Internal + USB portable storage (Android 12+):** Automatically detects mounted removable USB drives and merges `<USB>/Movies` with internal `/sdcard/Movies` into a single A–Z shelf (including TV show stacking across both drives). Listens for USB plug/unplug events and live file changes, shows a dual Internal + USB storage bar in the header when a drive is plugged in, notes `USB` / `Internal` in the Info dialog, and calculates freed space on the right drive inside the Delete dialog.
+- **Episodes picker fixes:** Removed the overlaid triangle play icon from episode thumbnails and added inner padding + zero-overflow focus styling so focused borders, buttons, and rows never clip off the edges.
 
 ## v3.6 changes (episode labels, redesigned picker, hero cleanup)
 

@@ -48,6 +48,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -65,7 +66,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
-    private enum class SortMode { ALPHABETIC, RECENT }
+    private data class DisplayEntry(
+        val groupKey: String,
+        val isGroupedShow: Boolean,
+        val showName: String,
+        val tmdbId: Int,
+        val items: List<VideoItem>,
+        val primaryItem: VideoItem
+    )
 
     private data class VideoItem(
         val uri: Uri?,
@@ -90,13 +98,17 @@ class MainActivity : Activity() {
     )
 
     private data class PosterCardRef(
+        val displayEntry: DisplayEntry,
         val item: VideoItem,
         val cardView: FrameLayout,
+        val frontWrap: FrameLayout,
         val artWrap: FrameLayout,
+        val stackBack1: View,
+        val stackBack2: View,
         val thumb: ImageView,
         val previewThumb: ImageView,
         val borderView: View,
-        val durationLabel: TextView,
+        val badgeLabel: TextView,
         val fallbackFooter: LinearLayout,
         val fallbackTitle: TextView
     )
@@ -133,10 +145,10 @@ class MainActivity : Activity() {
     private lateinit var heroPlayBtn: TextView
     private lateinit var heroInfoBtn: TextView
     private lateinit var heroDeleteBtn: TextView
+    private lateinit var heroEpisodesBtn: TextView
     private lateinit var emptyStateView: LinearLayout
     private lateinit var emptyStateTitle: TextView
     private lateinit var emptyStateSubtitle: TextView
-    private lateinit var sortButton: TextView
     private lateinit var refreshButton: TextView
     private lateinit var storageMoviesDot: View
     private lateinit var storageMoviesText: TextView
@@ -189,10 +201,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private var sortMode: SortMode = SortMode.ALPHABETIC
     @Volatile
     private var allItems: List<VideoItem> = emptyList()
     private var renderedItems: List<VideoItem> = emptyList()
+    private var renderedDisplayEntries: List<DisplayEntry> = emptyList()
+    private var regroupDebounceRunnable: Runnable? = null
     private val renderedRows = mutableListOf<PosterCardRef>()
     private var selectedIndex: Int = 0
     private var latestStorage: StorageSnapshot = StorageSnapshot(0L, 0L, 0L, 0L, 0L, 0, false)
@@ -250,7 +263,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val PREFS_NAME = "movies_tv_prefs"
-        private const val KEY_SORT_MODE = "sort_mode"
+        private const val KEY_LAST_PLAYED_PATH = "last_played_path"
+        private const val KEY_LAST_PLAYED_TV_PREFIX = "last_played_tv_"
         private const val PERMISSION_REQUEST = 42
         private const val DELETE_REQUEST = 43
         private const val SCAN_TIMEOUT_MS = 4000L
@@ -321,12 +335,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sortMode = if (prefs.getString(KEY_SORT_MODE, "az") == "recent") {
-            SortMode.RECENT
-        } else {
-            SortMode.ALPHABETIC
-        }
         tmdbStore = TmdbMetadataStore(applicationContext)
         buildScreen()
         requestPermissionsOrScan()
@@ -334,31 +342,27 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && activeDialog == null && !isPaused && !isFinishing && !isDestroyed) {
-            val rowPath = focusedRowPath ?: renderedRows.getOrNull(selectedIndex)?.item?.path
-            if (rowPath != null) {
+            val activeEntry = renderedRows.getOrNull(selectedIndex)?.displayEntry
+            val activeItem = activeEntry?.primaryItem
+                ?: focusedRowPath?.let { p -> allItems.firstOrNull { it.path == p } }
+            if (activeItem != null) {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_INFO,
                     KeyEvent.KEYCODE_MENU,
                     KeyEvent.KEYCODE_BUTTON_Y,
                     KeyEvent.KEYCODE_I -> {
-                        val item = allItems.firstOrNull { it.path == rowPath }
-                        if (item != null) {
-                            val metaNow = videoMetaCache[cacheKey(item)]
-                            val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                            val entryNow = lookupTmdbEntry(item, durNow)
-                            if (entryNow != null && entryNow.matched) {
-                                showMovieInfoDialog(item, entryNow, durNow, metaNow?.hasSubtitles == true)
-                                return true
-                            }
+                        val metaNow = videoMetaCache[cacheKey(activeItem)]
+                        val durNow = if (activeItem.durationMs > 0L) activeItem.durationMs else metaNow?.durationMs ?: 0L
+                        val entryNow = lookupTmdbEntry(activeItem, durNow)
+                        if (entryNow != null && entryNow.matched) {
+                            showMovieInfoDialog(activeItem, entryNow, durNow, metaNow?.hasSubtitles == true)
+                            return true
                         }
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        val item = allItems.firstOrNull { it.path == rowPath }
-                        if (item != null) {
-                            openInTclPlayer(item)
-                            return true
-                        }
+                        openInTclPlayer(activeItem)
+                        return true
                     }
                 }
             }
@@ -374,6 +378,7 @@ class MainActivity : Activity() {
         stopHoverPreview()
         stopFolderWatchers()
         ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::ambientBackdropBack.isInitialized) ambientBackdropBack.animate().cancel()
         if (::ambientBackdropFront.isInitialized) ambientBackdropFront.animate().cancel()
     }
@@ -575,15 +580,6 @@ class MainActivity : Activity() {
         storageWidget.addView(segmentedTrack, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(5) })
         header.addView(storageWidget, LinearLayout.LayoutParams(dp(344), -2))
 
-        sortButton = makeActionButton(sortLabel(), role = ButtonRole.PRIMARY) {
-            toggleSortMode()
-        }.apply {
-            id = View.generateViewId()
-            minWidth = dp(122)
-            maxLines = 1
-        }
-        header.addView(sortButton, LinearLayout.LayoutParams(-2, dp(40)).apply { rightMargin = dp(10) })
-
         refreshButton = makeActionButton("↻  Refresh", role = ButtonRole.PRIMARY) {
             scanAndRefresh(preserveFocus = false)
         }.apply {
@@ -591,9 +587,7 @@ class MainActivity : Activity() {
         }
         header.addView(refreshButton, LinearLayout.LayoutParams(-2, dp(40)))
 
-        sortButton.nextFocusRightId = refreshButton.id
-        sortButton.nextFocusLeftId = sortButton.id
-        refreshButton.nextFocusLeftId = sortButton.id
+        refreshButton.nextFocusLeftId = refreshButton.id
         refreshButton.nextFocusRightId = refreshButton.id
         foreground.addView(header, LinearLayout.LayoutParams(-1, -2))
 
@@ -709,17 +703,32 @@ class MainActivity : Activity() {
             minWidth = dp(86)
             visibility = View.GONE
         }
+        heroEpisodesBtn = makeActionButton("Episodes", role = ButtonRole.SECONDARY) {
+            val entry = renderedRows.getOrNull(selectedIndex)?.displayEntry ?: return@makeActionButton
+            if (entry.isGroupedShow) {
+                showEpisodesDialog(entry)
+            }
+        }.apply {
+            id = View.generateViewId()
+            minWidth = dp(104)
+            visibility = View.GONE
+        }
         heroDeleteBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
-            val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
-            val nextPath = renderedRows.getOrNull(selectedIndex + 1)?.item?.path
-                ?: renderedRows.getOrNull(selectedIndex - 1)?.item?.path
-            confirmDelete(item, nextPath)
+            val entry = renderedRows.getOrNull(selectedIndex)?.displayEntry ?: return@makeActionButton
+            if (entry.isGroupedShow) {
+                showEpisodesDialog(entry)
+                return@makeActionButton
+            }
+            val nextPath = renderedRows.getOrNull(selectedIndex + 1)?.displayEntry?.groupKey
+                ?: renderedRows.getOrNull(selectedIndex - 1)?.displayEntry?.groupKey
+            confirmDelete(entry.primaryItem, nextPath)
         }.apply {
             id = View.generateViewId()
             minWidth = dp(92)
         }
         heroActions.addView(heroPlayBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
         heroActions.addView(heroInfoBtn, LinearLayout.LayoutParams(-2, dp(42)).apply { rightMargin = dp(10) })
+        heroActions.addView(heroEpisodesBtn, LinearLayout.LayoutParams(-2, dp(42)))
         heroActions.addView(heroDeleteBtn, LinearLayout.LayoutParams(-2, dp(42)))
 
         heroSection.addView(heroTitle)
@@ -787,25 +796,34 @@ class MainActivity : Activity() {
 
     private enum class ButtonRole { PRIMARY, SECONDARY, DESTRUCTIVE }
 
-    private fun sortLabel(): String = if (sortMode == SortMode.RECENT) "Sort: Recent" else "Sort: A–Z"
-
-    private fun toggleSortMode() {
-        sortMode = if (sortMode == SortMode.ALPHABETIC) SortMode.RECENT else SortMode.ALPHABETIC
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_SORT_MODE, if (sortMode == SortMode.RECENT) "recent" else "az")
-            .apply()
-        sortButton.text = sortLabel()
-        scroll.scrollTo(0, 0)
-        if (allItems.isNotEmpty()) {
-            val sorted = sortItems(allItems)
-            renderMovies(sorted, latestStorage, scanGeneration.get(), preserveFocus = true, focusHeader = true)
-            scroll.post {
-                if (!isFinishing && !isDestroyed) {
-                    scroll.scrollTo(0, 0)
-                }
-            }
+    private fun saveLastPlayed(item: VideoItem, tmdbEntry: TmdbMetadataStore.TmdbEntry?) {
+        val editor = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        editor.putString(KEY_LAST_PLAYED_PATH, item.path)
+        if (tmdbEntry != null && tmdbEntry.matched && tmdbEntry.mediaType == "tv" && tmdbEntry.tmdbId > 0) {
+            editor.putString("$KEY_LAST_PLAYED_TV_PREFIX${tmdbEntry.tmdbId}", item.path)
         }
+        editor.apply()
+    }
+
+    private fun lastPlayedForShow(tmdbId: Int): String? {
+        if (tmdbId <= 0) return null
+        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId", null)
+    }
+
+    private fun clearLastPlayedIfMatches(path: String, tmdbId: Int) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        var changed = false
+        if (prefs.getString(KEY_LAST_PLAYED_PATH, null) == path) {
+            editor.remove(KEY_LAST_PLAYED_PATH)
+            changed = true
+        }
+        if (tmdbId > 0 && prefs.getString("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId", null) == path) {
+            editor.remove("$KEY_LAST_PLAYED_TV_PREFIX$tmdbId")
+            changed = true
+        }
+        if (changed) editor.apply()
     }
 
     private fun lookupTmdbEntry(item: VideoItem, durationMs: Long): TmdbMetadataStore.TmdbEntry? {
@@ -849,23 +867,117 @@ class MainActivity : Activity() {
         return stripped.ifEmpty { raw }
     }
 
+    private fun entryForItem(item: VideoItem): TmdbMetadataStore.TmdbEntry? {
+        val dur = if (item.durationMs > 0L) item.durationMs else videoMetaCache[cacheKey(item)]?.durationMs ?: 0L
+        return lookupTmdbEntry(item, dur)
+    }
+
     private fun sortItems(items: List<VideoItem>): List<VideoItem> {
-        fun entryFor(item: VideoItem): TmdbMetadataStore.TmdbEntry? {
-            val dur = if (item.durationMs > 0L) item.durationMs else videoMetaCache[cacheKey(item)]?.durationMs ?: 0L
-            return lookupTmdbEntry(item, dur)
+        return items.sortedWith(
+            compareBy<VideoItem> { sortKeyFor(it) }
+                .thenBy { entryForItem(it)?.seasonNumber ?: 0 }
+                .thenBy { entryForItem(it)?.episodeNumber ?: 0 }
+                .thenBy { it.name.lowercase(Locale.US) }
+        )
+    }
+
+    private fun buildDisplayEntries(items: List<VideoItem>): List<DisplayEntry> {
+        val tvGroups = LinkedHashMap<Int, MutableList<VideoItem>>()
+        val tvNames = HashMap<Int, String>()
+        val singles = mutableListOf<VideoItem>()
+
+        for (item in items) {
+            val entry = entryForItem(item)
+            if (entry != null && entry.matched && entry.mediaType == "tv" && entry.tmdbId > 0) {
+                tvGroups.getOrPut(entry.tmdbId) { mutableListOf() }.add(item)
+                if (!tvNames.containsKey(entry.tmdbId)) {
+                    tvNames[entry.tmdbId] = entry.showName.ifEmpty { entry.displayTitle.ifEmpty { item.cleanTitle } }
+                }
+            } else {
+                singles.add(item)
+            }
         }
-        return when (sortMode) {
-            SortMode.ALPHABETIC -> items.sortedWith(
-                compareBy<VideoItem> { sortKeyFor(it) }
-                    .thenBy { entryFor(it)?.seasonNumber ?: 0 }
-                    .thenBy { entryFor(it)?.episodeNumber ?: 0 }
-                    .thenBy { displayTitleFor(it).lowercase(Locale.US) }
+
+        val result = mutableListOf<DisplayEntry>()
+        for ((tmdbId, eps) in tvGroups) {
+            val sortedEps = eps.sortedWith(
+                compareBy<VideoItem> { entryForItem(it)?.seasonNumber ?: 0 }
+                    .thenBy { entryForItem(it)?.episodeNumber ?: 0 }
+                    .thenBy { it.name.lowercase(Locale.US) }
             )
-            SortMode.RECENT -> items.sortedWith(
-                compareByDescending<VideoItem> { it.modifiedMs }
-                    .thenBy { sortKeyFor(it) }
+            if (sortedEps.size >= 2) {
+                val remembered = lastPlayedForShow(tmdbId)
+                val primary = remembered?.let { p -> sortedEps.firstOrNull { it.path == p } } ?: sortedEps.first()
+                result.add(
+                    DisplayEntry(
+                        groupKey = "tv:$tmdbId",
+                        isGroupedShow = true,
+                        showName = tvNames[tmdbId] ?: primary.cleanTitle,
+                        tmdbId = tmdbId,
+                        items = sortedEps,
+                        primaryItem = primary
+                    )
+                )
+            } else {
+                val only = sortedEps.first()
+                result.add(
+                    DisplayEntry(
+                        groupKey = only.path,
+                        isGroupedShow = false,
+                        showName = tvNames[tmdbId] ?: only.cleanTitle,
+                        tmdbId = tmdbId,
+                        items = sortedEps,
+                        primaryItem = only
+                    )
+                )
+            }
+        }
+
+        for (item in singles) {
+            val entry = entryForItem(item)
+            result.add(
+                DisplayEntry(
+                    groupKey = item.path,
+                    isGroupedShow = false,
+                    showName = entry?.showName ?: "",
+                    tmdbId = if (entry != null && entry.matched && entry.mediaType == "tv") entry.tmdbId else 0,
+                    items = listOf(item),
+                    primaryItem = item
+                )
             )
         }
+
+        return result.sortedWith(
+            compareBy<DisplayEntry> { de ->
+                val raw = (if (de.isGroupedShow) de.showName else displayTitleFor(de.primaryItem)).trim().lowercase(Locale.US)
+                raw.replace(SORT_LEADING_ARTICLE_REGEX, "").trim().ifEmpty { raw }
+            }.thenBy { de ->
+                de.primaryItem.name.lowercase(Locale.US)
+            }
+        )
+    }
+
+    private fun scheduleRegroupIfNeeded() {
+        if (isFinishing || isDestroyed || activeDialog != null) return
+        regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            regroupDebounceRunnable = null
+            if (isFinishing || isDestroyed || activeDialog != null) return@Runnable
+            val items = renderedItems
+            if (items.isEmpty()) return@Runnable
+            val nextGroups = buildDisplayEntries(items)
+            val sameStructure = nextGroups.size == renderedDisplayEntries.size &&
+                nextGroups.indices.all {
+                    val a = nextGroups[it]
+                    val b = renderedDisplayEntries[it]
+                    a.groupKey == b.groupKey && a.items.size == b.items.size
+                }
+            if (!sameStructure) {
+                renderMovies(items, latestStorage, scanGeneration.get(), preserveFocus = true)
+            }
+        }
+        regroupDebounceRunnable = task
+        mainHandler.postDelayed(task, 260L)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1068,7 +1180,6 @@ class MainActivity : Activity() {
         emptyStateTitle.text = "Allow media access to browse /sdcard/Movies"
         emptyStateSubtitle.text = "Select Refresh in the top right and choose Allow when prompted."
         emptyStateView.visibility = View.VISIBLE
-        sortButton.nextFocusDownId = View.NO_ID
         refreshButton.nextFocusDownId = View.NO_ID
         refreshButton.requestFocus()
     }
@@ -2056,12 +2167,14 @@ class MainActivity : Activity() {
         stopHoverPreview()
         clearFocusedEndTime()
         renderedItems = items
+        val displayEntries = buildDisplayEntries(items)
+        renderedDisplayEntries = displayEntries
         updateStorageUi(storage)
         updateSubtitle(items.size)
         list.removeAllViews()
         renderedRows.clear()
 
-        if (items.isEmpty()) {
+        if (displayEntries.isEmpty()) {
             selectedIndex = 0
             focusedRowPath = null
             heroSection.visibility = View.GONE
@@ -2071,7 +2184,6 @@ class MainActivity : Activity() {
             scroll.visibility = View.INVISIBLE
             scheduleAmbientColor(0)
             scheduleBackdropFor(null, 0L)
-            sortButton.nextFocusDownId = View.NO_ID
             refreshButton.nextFocusDownId = View.NO_ID
             refreshButton.requestFocus()
             return
@@ -2084,27 +2196,31 @@ class MainActivity : Activity() {
         val retryTmdb = forceTmdbRetry
         forceTmdbRetry = false
 
-        items.forEachIndexed { index, item ->
-            val ref = createPosterCard(item, index, generation, retryTmdb)
+        displayEntries.forEachIndexed { index, displayEntry ->
+            val ref = createPosterCard(displayEntry, index, generation, retryTmdb)
             renderedRows.add(ref)
             val lp = LinearLayout.LayoutParams(
                 ref.cardView.layoutParams.width,
                 dp(180)
             ).apply {
-                if (index < items.lastIndex) rightMargin = dp(14)
+                if (index < displayEntries.lastIndex) rightMargin = dp(14)
             }
             list.addView(ref.cardView, lp)
         }
 
-        val targetPath = if (preserveFocus) lastFocusedPath else null
-        val matchIndex = if (targetPath != null) items.indexOfFirst { it.path == targetPath } else -1
+        val targetKey = if (preserveFocus) lastFocusedPath else null
+        val matchIndex = if (targetKey != null) {
+            displayEntries.indexOfFirst { de ->
+                de.groupKey == targetKey || de.items.any { it.path == targetKey }
+            }
+        } else -1
         selectedIndex = if (matchIndex >= 0) matchIndex else 0
         selectItem(selectedIndex, forceBackdrop = true)
         rebuildRowFocusChain()
 
         if (focusHeader) {
-            sortButton.post {
-                if (!isFinishing && !isDestroyed) sortButton.requestFocus()
+            refreshButton.post {
+                if (!isFinishing && !isDestroyed) refreshButton.requestFocus()
             }
             return
         }
@@ -2124,10 +2240,6 @@ class MainActivity : Activity() {
         if (resLabel != null) parts.add(resLabel)
         val ext = item.name.substringAfterLast('.', "").uppercase(Locale.US)
         if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.US)) parts.add(ext)
-        if (sortMode == SortMode.RECENT) {
-            val rel = formatRelativeDate(item.modifiedMs)
-            if (rel.isNotEmpty()) parts.add(rel)
-        }
         return parts.joinToString("   ·   ")
     }
 
@@ -2161,10 +2273,11 @@ class MainActivity : Activity() {
     private fun selectItem(index: Int, forceBackdrop: Boolean = false) {
         val ref = renderedRows.getOrNull(index) ?: return
         selectedIndex = index
-        val item = ref.item
+        val displayEntry = ref.displayEntry
+        val item = displayEntry.primaryItem
         lastFocusedPath = item.path
         focusedRowPath = item.path
-        updateHeroFor(item)
+        updateHeroFor(displayEntry)
         val meta = videoMetaCache[cacheKey(item)]
         val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
         scheduleBackdropFor(item, dur, force = forceBackdrop)
@@ -2179,7 +2292,8 @@ class MainActivity : Activity() {
         rebuildRowFocusChain()
     }
 
-    private fun updateHeroFor(item: VideoItem) {
+    private fun updateHeroFor(displayEntry: DisplayEntry) {
+        val item = displayEntry.primaryItem
         val meta = videoMetaCache[cacheKey(item)]
         val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
         val wPx = if (item.widthPx > 0) item.widthPx else meta?.widthPx ?: 0
@@ -2187,13 +2301,21 @@ class MainActivity : Activity() {
         val entry = lookupTmdbEntry(item, dur)
         val isMatched = entry != null && entry.matched
 
-        heroTitle.text = if (isMatched && entry!!.displayTitle.isNotEmpty()) {
+        heroTitle.text = if (displayEntry.isGroupedShow && displayEntry.showName.isNotEmpty()) {
+            displayEntry.showName
+        } else if (isMatched && entry!!.displayTitle.isNotEmpty()) {
             entry.displayTitle
         } else {
             item.cleanTitle
         }
 
-        val (subText, subIsEpisode) = subtitleTextFor(item, entry)
+        val (rawSubText, subIsEpisode) = subtitleTextFor(item, entry)
+        val isResuming = displayEntry.isGroupedShow && lastPlayedForShow(displayEntry.tmdbId) == item.path
+        val subText = if (isResuming && rawSubText.isNotEmpty()) {
+            "Last played  ·  $rawSubText"
+        } else {
+            rawSubText
+        }
         if (subText.isNotEmpty()) {
             heroSubtitle.text = subText
             heroSubtitle.setTextColor(if (subIsEpisode) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
@@ -2203,7 +2325,15 @@ class MainActivity : Activity() {
             heroSubtitle.visibility = View.GONE
         }
 
-        heroMetaText.text = buildTypographicMeta(item, wPx, hPx)
+        if (displayEntry.isGroupedShow) {
+            val totalBytes = displayEntry.items.sumOf { it.sizeBytes }
+            val metaParts = mutableListOf(formatBytes(totalBytes), "${displayEntry.items.size} episodes")
+            val resLabel = formatResolution(wPx, hPx)
+            if (resLabel != null) metaParts.add(resLabel)
+            heroMetaText.text = metaParts.joinToString("   ·   ")
+        } else {
+            heroMetaText.text = buildTypographicMeta(item, wPx, hPx)
+        }
         heroSubBadge.visibility = if (meta?.hasSubtitles == true) View.VISIBLE else View.GONE
         val cue = formatTmdbCue(entry)
         if (cue.isNotEmpty()) {
@@ -2222,36 +2352,37 @@ class MainActivity : Activity() {
         }
 
         heroInfoBtn.visibility = if (isMatched) View.VISIBLE else View.GONE
+        heroEpisodesBtn.visibility = if (displayEntry.isGroupedShow) View.VISIBLE else View.GONE
+        heroDeleteBtn.visibility = if (displayEntry.isGroupedShow) View.GONE else View.VISIBLE
     }
 
     private fun rebuildRowFocusChain() {
         if (renderedRows.isEmpty()) {
-            sortButton.nextFocusDownId = View.NO_ID
             refreshButton.nextFocusDownId = View.NO_ID
             return
         }
         val activeCard = renderedRows.getOrNull(selectedIndex)?.cardView ?: renderedRows.first().cardView
         val hasInfo = heroInfoBtn.visibility == View.VISIBLE
+        val trailingBtn = if (heroEpisodesBtn.visibility == View.VISIBLE) heroEpisodesBtn else heroDeleteBtn
 
-        sortButton.nextFocusDownId = heroPlayBtn.id
-        refreshButton.nextFocusDownId = heroDeleteBtn.id
+        refreshButton.nextFocusDownId = heroPlayBtn.id
 
         heroPlayBtn.nextFocusLeftId = heroPlayBtn.id
-        heroPlayBtn.nextFocusRightId = if (hasInfo) heroInfoBtn.id else heroDeleteBtn.id
-        heroPlayBtn.nextFocusUpId = sortButton.id
+        heroPlayBtn.nextFocusRightId = if (hasInfo) heroInfoBtn.id else trailingBtn.id
+        heroPlayBtn.nextFocusUpId = refreshButton.id
         heroPlayBtn.nextFocusDownId = activeCard.id
 
         if (hasInfo) {
             heroInfoBtn.nextFocusLeftId = heroPlayBtn.id
-            heroInfoBtn.nextFocusRightId = heroDeleteBtn.id
-            heroInfoBtn.nextFocusUpId = sortButton.id
+            heroInfoBtn.nextFocusRightId = trailingBtn.id
+            heroInfoBtn.nextFocusUpId = refreshButton.id
             heroInfoBtn.nextFocusDownId = activeCard.id
         }
 
-        heroDeleteBtn.nextFocusLeftId = if (hasInfo) heroInfoBtn.id else heroPlayBtn.id
-        heroDeleteBtn.nextFocusRightId = heroDeleteBtn.id
-        heroDeleteBtn.nextFocusUpId = refreshButton.id
-        heroDeleteBtn.nextFocusDownId = activeCard.id
+        trailingBtn.nextFocusLeftId = if (hasInfo) heroInfoBtn.id else heroPlayBtn.id
+        trailingBtn.nextFocusRightId = trailingBtn.id
+        trailingBtn.nextFocusUpId = refreshButton.id
+        trailingBtn.nextFocusDownId = activeCard.id
 
         for (i in renderedRows.indices) {
             val card = renderedRows[i].cardView
@@ -2294,23 +2425,94 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateCardBadge(ref: PosterCardRef, durationMs: Long) {
+        val displayEntry = ref.displayEntry
+        if (displayEntry.isGroupedShow) {
+            ref.badgeLabel.text = "${displayEntry.items.size} eps"
+            ref.badgeLabel.setTextColor(0xFFFDE68A.toInt())
+            ref.badgeLabel.visibility = View.VISIBLE
+            return
+        }
+        val tmdb = lookupTmdbEntry(ref.item, durationMs)
+        if (tmdb != null && tmdb.matched && tmdb.mediaType == "tv" && tmdb.seasonNumber > 0 && tmdb.episodeNumber > 0) {
+            ref.badgeLabel.text = "S${tmdb.seasonNumber} E${tmdb.episodeNumber}"
+            ref.badgeLabel.setTextColor(0xFFFDE68A.toInt())
+            ref.badgeLabel.visibility = View.VISIBLE
+            return
+        }
+        val durStr = formatDuration(durationMs)
+        if (durStr.isNotEmpty()) {
+            ref.badgeLabel.text = durStr
+            ref.badgeLabel.setTextColor(0xFFF4F4F5.toInt())
+            ref.badgeLabel.visibility = View.VISIBLE
+        } else {
+            ref.badgeLabel.visibility = View.GONE
+        }
+    }
+
     private fun createPosterCard(
-        item: VideoItem,
+        displayEntry: DisplayEntry,
         index: Int,
         generation: Int,
         forceTmdb: Boolean
     ): PosterCardRef {
+        val item = displayEntry.primaryItem
         val cachedMeta = videoMetaCache[cacheKey(item)]
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
         val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
         val hasPosterMode = cachedTmdb != null && cachedTmdb.matched && cachedTmdb.posterFile.isNotEmpty()
-        val cardWidth = if (hasPosterMode) dp(120) else dp(208)
+        val isGrouped = displayEntry.isGroupedShow
+        val frontWidth = if (hasPosterMode) dp(120) else dp(208)
+        val outerWidth = if (isGrouped) frontWidth + dp(8) else frontWidth
 
         val card = FrameLayout(this).apply {
             id = View.generateViewId()
-            layoutParams = LinearLayout.LayoutParams(cardWidth, dp(180))
+            layoutParams = LinearLayout.LayoutParams(outerWidth, dp(180))
             isFocusable = true
             isFocusableInTouchMode = true
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        // Subtle Netflix-style peeking cards behind a stacked TV show poster.
+        val stackBack2 = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(0xFF1E1E26.toInt())
+                setStroke(dp(1), 0x33FFFFFF)
+            }
+            alpha = 0.7f
+            visibility = if (isGrouped && displayEntry.items.size >= 3) View.VISIBLE else View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val stackBack1 = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(0xFF24242E.toInt())
+                setStroke(dp(1), 0x44FFFFFF)
+            }
+            alpha = 0.88f
+            visibility = if (isGrouped) View.VISIBLE else View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        card.addView(
+            stackBack2,
+            FrameLayout.LayoutParams(frontWidth, dp(164), Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(8)
+                bottomMargin = dp(10)
+            }
+        )
+        card.addView(
+            stackBack1,
+            FrameLayout.LayoutParams(frontWidth, dp(172), Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(4)
+                bottomMargin = dp(5)
+            }
+        )
+
+        val frontWrap = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(10).toFloat()
@@ -2333,31 +2535,33 @@ class MainActivity : Activity() {
         }
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Artwork for ${item.cleanTitle}"
+            contentDescription = if (isGrouped) {
+                "Artwork for ${displayEntry.showName}, ${displayEntry.items.size} episodes"
+            } else {
+                "Artwork for ${item.cleanTitle}"
+            }
         }
         val previewThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             alpha = 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val durationLabel = TextView(this).apply {
-            val durStr = formatDuration(effectiveDuration)
-            text = durStr
+        val badgeLabel = TextView(this).apply {
             textSize = 10.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFF4F4F5.toInt())
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(4).toFloat()
-                setColor(0xC009090B.toInt())
+                setColor(0xDC09090B.toInt())
             }
-            visibility = if (durStr.isNotEmpty()) View.VISIBLE else View.GONE
+            visibility = View.GONE
         }
         artWrap.addView(thumb, FrameLayout.LayoutParams(-1, -1))
         artWrap.addView(previewThumb, FrameLayout.LayoutParams(-1, -1))
         artWrap.addView(
-            durationLabel,
+            badgeLabel,
             FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
                 setMargins(0, 0, dp(7), dp(7))
             }
@@ -2370,7 +2574,7 @@ class MainActivity : Activity() {
             visibility = if (hasPosterMode) View.GONE else View.VISIBLE
         }
         val fallbackTitle = TextView(this).apply {
-            text = item.cleanTitle
+            text = if (isGrouped) displayEntry.showName else item.cleanTitle
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(0xFFFAFAFA.toInt())
@@ -2386,27 +2590,39 @@ class MainActivity : Activity() {
             inner.addView(artWrap, LinearLayout.LayoutParams(-1, dp(117)))
             inner.addView(fallbackFooter, LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        card.addView(inner, FrameLayout.LayoutParams(-1, -1))
+        frontWrap.addView(inner, FrameLayout.LayoutParams(-1, -1))
 
         val borderView = View(this).apply {
             background = thumbBorderDrawable(focused = false)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        card.addView(borderView, FrameLayout.LayoutParams(-1, -1))
+        frontWrap.addView(borderView, FrameLayout.LayoutParams(-1, -1))
+        card.addView(frontWrap, FrameLayout.LayoutParams(frontWidth, dp(180), Gravity.BOTTOM or Gravity.START))
 
         val ref = PosterCardRef(
+            displayEntry = displayEntry,
             item = item,
             cardView = card,
+            frontWrap = frontWrap,
             artWrap = artWrap,
+            stackBack1 = stackBack1,
+            stackBack2 = stackBack2,
             thumb = thumb,
             previewThumb = previewThumb,
             borderView = borderView,
-            durationLabel = durationLabel,
+            badgeLabel = badgeLabel,
             fallbackFooter = fallbackFooter,
             fallbackTitle = fallbackTitle
         )
+        updateCardBadge(ref, effectiveDuration)
 
-        card.setOnClickListener { openInTclPlayer(item) }
+        card.setOnClickListener {
+            if (displayEntry.isGroupedShow) {
+                showEpisodesDialog(displayEntry)
+            } else {
+                openInTclPlayer(displayEntry.primaryItem)
+            }
+        }
         card.setOnFocusChangeListener { v, focused ->
             borderView.background = thumbBorderDrawable(focused = focused, selected = index == selectedIndex)
             animateFocus(v, focused, targetScale = 1.07f, focusedElevationDp = 12)
@@ -2433,11 +2649,28 @@ class MainActivity : Activity() {
         val inner = ref.artWrap.parent as? LinearLayout ?: return
         val wasPoster = ref.fallbackFooter.visibility == View.GONE
         if (!wasPoster) {
+            val frontW = dp(120)
+            val outerW = if (ref.displayEntry.isGroupedShow) frontW + dp(8) else frontW
             ref.fallbackFooter.visibility = View.GONE
             ref.artWrap.layoutParams = LinearLayout.LayoutParams(-1, -1)
+            val frontLp = ref.frontWrap.layoutParams as? FrameLayout.LayoutParams
+            if (frontLp != null && frontLp.width != frontW) {
+                frontLp.width = frontW
+                ref.frontWrap.layoutParams = frontLp
+            }
+            val b1Lp = ref.stackBack1.layoutParams as? FrameLayout.LayoutParams
+            if (b1Lp != null && b1Lp.width != frontW) {
+                b1Lp.width = frontW
+                ref.stackBack1.layoutParams = b1Lp
+            }
+            val b2Lp = ref.stackBack2.layoutParams as? FrameLayout.LayoutParams
+            if (b2Lp != null && b2Lp.width != frontW) {
+                b2Lp.width = frontW
+                ref.stackBack2.layoutParams = b2Lp
+            }
             val lp = ref.cardView.layoutParams as? LinearLayout.LayoutParams
-            if (lp != null && lp.width != dp(120)) {
-                lp.width = dp(120)
+            if (lp != null && lp.width != outerW) {
+                lp.width = outerW
                 ref.cardView.layoutParams = lp
             }
             inner.requestLayout()
@@ -2664,13 +2897,9 @@ class MainActivity : Activity() {
                         ref.thumb.alpha = 1f
                     }
                 }
-                val durStr = formatDuration(finalDuration)
-                if (durStr.isNotEmpty()) {
-                    ref.durationLabel.text = durStr
-                    ref.durationLabel.visibility = View.VISIBLE
-                }
+                updateCardBadge(ref, finalDuration)
                 if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
-                    updateHeroFor(item)
+                    updateHeroFor(ref.displayEntry)
                     val durChanged = finalDuration > 0L && focusedCardDurationMs != finalDuration
                     if (durChanged) {
                         focusedCardDurationMs = finalDuration
@@ -2789,13 +3018,17 @@ class MainActivity : Activity() {
                         ref.thumb.alpha = 1f
                     }
                 }
+                updateCardBadge(ref, durationMs)
                 if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
-                    updateHeroFor(item)
+                    updateHeroFor(ref.displayEntry)
                     rebuildRowFocusChain()
                     if (artAmbient != 0) scheduleAmbientColor(artAmbient)
                     if (entry.isBackdrop && entry.artworkFile.isNotEmpty()) {
                         scheduleBackdropFor(item, durationMs)
                     }
+                }
+                if (entry.mediaType == "tv" && entry.tmdbId > 0) {
+                    scheduleRegroupIfNeeded()
                 }
             }
         }
@@ -2844,6 +3077,7 @@ class MainActivity : Activity() {
 
     private fun openInTclPlayer(item: VideoItem) {
         lastFocusedPath = item.path
+        saveLastPlayed(item, entryForItem(item))
         val file = File(item.path)
         if (!file.exists()) {
             Toast.makeText(this, "File no longer exists. Refreshing list…", Toast.LENGTH_SHORT).show()
@@ -3139,6 +3373,266 @@ class MainActivity : Activity() {
         playBtn.post { playBtn.requestFocus() }
     }
 
+    private fun showEpisodesDialog(displayEntry: DisplayEntry) {
+        stopHoverPreview()
+        activeDialog?.dismiss()
+        isDeleteDialogShowing = true
+
+        val dialog = Dialog(this)
+        activeDialog = dialog
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(0xFF141418.toInt())
+                setStroke(dp(1), 0xFF2B2B34.toInt())
+            }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
+                }
+            }
+            clipToOutline = true
+        }
+
+        val firstItem = displayEntry.primaryItem
+        val firstEntry = entryForItem(firstItem)
+        val hasHeroBg = firstEntry != null && firstEntry.isBackdrop && firstEntry.artworkFile.isNotEmpty()
+        if (hasHeroBg) {
+            val heroBox = FrameLayout(this)
+            val heroImg = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                val cachedBg = bgBackdropCache.get(firstEntry!!.artworkFile)?.takeIf { !it.isRecycled }
+                if (cachedBg != null) setImageBitmap(cachedBg)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val heroScrim = View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x33141418, 0xBB141418.toInt(), 0xFF141418.toInt())
+                )
+            }
+            heroBox.addView(heroImg, FrameLayout.LayoutParams(-1, -1))
+            heroBox.addView(heroScrim, FrameLayout.LayoutParams(-1, -1))
+            panel.addView(heroBox, LinearLayout.LayoutParams(-1, dp(104)))
+        }
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val topPad = if (hasHeroBg) dp(4) else dp(22)
+            setPadding(dp(26), topPad, dp(26), dp(20))
+        }
+
+        body.addView(TextView(this).apply {
+            text = displayEntry.showName.ifEmpty { firstItem.cleanTitle }
+            textSize = 23f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFFAFAFA.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+
+        val totalBytes = displayEntry.items.sumOf { it.sizeBytes }
+        body.addView(TextView(this).apply {
+            text = "${displayEntry.items.size} episodes   ·   ${formatBytes(totalBytes)} total"
+            textSize = 13f
+            setTextColor(0xFFA1A1AA.toInt())
+            setPadding(0, dp(3), 0, dp(12))
+        })
+
+        val rowsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val rowScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(rowsContainer)
+        }
+
+        val rememberedPath = lastPlayedForShow(displayEntry.tmdbId)
+        var initialFocusBtn: TextView? = null
+        val rowPlayBtns = mutableListOf<TextView>()
+        val rowInfoBtns = mutableListOf<TextView?>()
+        val rowDelBtns = mutableListOf<TextView>()
+
+        displayEntry.items.forEachIndexed { idx, epItem ->
+            val epMeta = videoMetaCache[cacheKey(epItem)]
+            val epDur = if (epItem.durationMs > 0L) epItem.durationMs else epMeta?.durationMs ?: 0L
+            val epW = if (epItem.widthPx > 0) epItem.widthPx else epMeta?.widthPx ?: 0
+            val epH = if (epItem.heightPx > 0) epItem.heightPx else epMeta?.heightPx ?: 0
+            val epEntry = lookupTmdbEntry(epItem, epDur)
+            val isLast = rememberedPath == epItem.path
+
+            val epRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(11), dp(12), dp(11))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(if (isLast) 0xFF1F1D16.toInt() else 0xFF1B1B21.toInt())
+                    setStroke(dp(1), if (isLast) 0x55F9BA17 else 0xFF282831.toInt())
+                }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val label = if (epEntry != null && epEntry.matched) {
+                TmdbMetadataStore.formatEpisodeLabel(epEntry.seasonNumber, epEntry.episodeNumber, epEntry.episodeTitle)
+            } else {
+                ""
+            }.ifEmpty { epItem.cleanTitle }
+
+            textCol.addView(TextView(this).apply {
+                text = label
+                textSize = 14.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(if (isLast) 0xFFFDE68A.toInt() else 0xFFFAFAFA.toInt())
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+
+            val facts = mutableListOf<String>()
+            if (isLast) facts.add("Last played")
+            val rtLabel = formatRuntimeLabel(epEntry?.runtimeMinutes ?: 0, epDur)
+            if (rtLabel.isNotEmpty()) facts.add(rtLabel)
+            facts.add(formatBytes(epItem.sizeBytes))
+            val res = formatResolution(epW, epH)
+            if (res != null) facts.add(res)
+            if (epMeta?.hasSubtitles == true) facts.add("Sub")
+
+            textCol.addView(TextView(this).apply {
+                text = facts.joinToString("  ·  ")
+                textSize = 12f
+                setTextColor(0xFFA1A1AA.toInt())
+                setPadding(0, dp(3), 0, 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            epRow.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(10) })
+
+            val playBtn = makeActionButton("▶  Play", role = ButtonRole.PRIMARY) {
+                dialog.dismiss()
+                openInTclPlayer(epItem)
+            }.apply {
+                id = View.generateViewId()
+                minWidth = dp(86)
+                textSize = 12.5f
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+            }
+
+            val infoBtn = if (epEntry != null && epEntry.matched) {
+                makeActionButton("Info", role = ButtonRole.SECONDARY) {
+                    dialog.dismiss()
+                    showMovieInfoDialog(epItem, epEntry, epDur, epMeta?.hasSubtitles == true)
+                }.apply {
+                    id = View.generateViewId()
+                    minWidth = dp(64)
+                    textSize = 12.5f
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                }
+            } else null
+
+            val delBtn = makeActionButton("Delete", role = ButtonRole.DESTRUCTIVE) {
+                val nextSibling = displayEntry.items.getOrNull(idx + 1)?.path
+                    ?: displayEntry.items.getOrNull(idx - 1)?.path
+                    ?: renderedRows.getOrNull(selectedIndex + 1)?.displayEntry?.groupKey
+                    ?: renderedRows.getOrNull(selectedIndex - 1)?.displayEntry?.groupKey
+                dialog.dismiss()
+                confirmDelete(epItem, nextSibling)
+            }.apply {
+                id = View.generateViewId()
+                minWidth = dp(74)
+                textSize = 12.5f
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+            }
+
+            playBtn.nextFocusLeftId = playBtn.id
+            playBtn.nextFocusRightId = infoBtn?.id ?: delBtn.id
+            if (infoBtn != null) {
+                infoBtn.nextFocusLeftId = playBtn.id
+                infoBtn.nextFocusRightId = delBtn.id
+            }
+            delBtn.nextFocusLeftId = infoBtn?.id ?: playBtn.id
+            delBtn.nextFocusRightId = delBtn.id
+
+            epRow.addView(playBtn, LinearLayout.LayoutParams(-2, dp(36)).apply { rightMargin = dp(8) })
+            if (infoBtn != null) {
+                epRow.addView(infoBtn, LinearLayout.LayoutParams(-2, dp(36)).apply { rightMargin = dp(8) })
+            }
+            epRow.addView(delBtn, LinearLayout.LayoutParams(-2, dp(36)))
+
+            rowsContainer.addView(epRow, LinearLayout.LayoutParams(-1, -2).apply {
+                if (idx < displayEntry.items.lastIndex) bottomMargin = dp(8)
+            })
+
+            rowPlayBtns.add(playBtn)
+            rowInfoBtns.add(infoBtn)
+            rowDelBtns.add(delBtn)
+            if (isLast || initialFocusBtn == null) {
+                initialFocusBtn = playBtn
+            }
+        }
+
+        val closeBtn = makeActionButton("Close", role = ButtonRole.SECONDARY) {
+            dialog.dismiss()
+        }.apply {
+            id = View.generateViewId()
+            minWidth = dp(104)
+            gravity = Gravity.CENTER
+            nextFocusLeftId = id
+            nextFocusRightId = id
+            nextFocusDownId = id
+            if (rowPlayBtns.isNotEmpty()) nextFocusUpId = rowPlayBtns.last().id
+        }
+
+        // Wire crisp vertical D-pad navigation across episode rows -> Close
+        for (i in rowPlayBtns.indices) {
+            rowPlayBtns[i].nextFocusUpId = if (i > 0) rowPlayBtns[i - 1].id else rowPlayBtns[i].id
+            rowPlayBtns[i].nextFocusDownId = if (i < rowPlayBtns.lastIndex) rowPlayBtns[i + 1].id else closeBtn.id
+
+            val info = rowInfoBtns[i]
+            if (info != null) {
+                info.nextFocusUpId = if (i > 0) (rowInfoBtns[i - 1]?.id ?: rowPlayBtns[i - 1].id) else info.id
+                info.nextFocusDownId = if (i < rowPlayBtns.lastIndex) (rowInfoBtns[i + 1]?.id ?: rowPlayBtns[i + 1].id) else closeBtn.id
+            }
+            rowDelBtns[i].nextFocusUpId = if (i > 0) rowDelBtns[i - 1].id else rowDelBtns[i].id
+            rowDelBtns[i].nextFocusDownId = if (i < rowDelBtns.lastIndex) rowDelBtns[i + 1].id else closeBtn.id
+        }
+
+        val maxScrollH = (resources.displayMetrics.heightPixels * 0.44f).toInt().coerceAtLeast(dp(180))
+        val scrollLp = if (displayEntry.items.size > 4) {
+            LinearLayout.LayoutParams(-1, maxScrollH)
+        } else {
+            LinearLayout.LayoutParams(-1, -2)
+        }
+        body.addView(rowScroll, scrollLp)
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(14), 0, 0)
+        }
+        footer.addView(closeBtn, LinearLayout.LayoutParams(-2, dp(42)))
+        body.addView(footer)
+        panel.addView(body)
+
+        dialog.setContentView(panel)
+        dialog.window?.setLayout(dp(700), LinearLayout.LayoutParams.WRAP_CONTENT)
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                isDeleteDialogShowing = false
+            }
+        }
+        dialog.show()
+        (initialFocusBtn ?: closeBtn).post { (initialFocusBtn ?: closeBtn).requestFocus() }
+    }
+
     private fun confirmDelete(item: VideoItem, nextFocusPath: String?) {
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -3341,6 +3835,7 @@ class MainActivity : Activity() {
             videoMetaCache.remove(key)
             if (::tmdbStore.isInitialized) {
                 val oldEntry = tmdbStore.findCachedForFile(it.name, it.sizeBytes)
+                clearLastPlayedIfMatches(it.path, if (oldEntry != null && oldEntry.mediaType == "tv") oldEntry.tmdbId else 0)
                 if (oldEntry != null) {
                     if (oldEntry.artworkFile.isNotEmpty()) {
                         bgBackdropCache.remove(oldEntry.artworkFile)

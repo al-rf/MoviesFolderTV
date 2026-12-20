@@ -1,6 +1,13 @@
-# Movies TV app v3.4.1
+# Movies TV app v3.5
 
 Simple Android TV movie & TV episode browser for `/sdcard/Movies`.
+
+## v3.5 changes (show stacking, always A–Z, last-played memory)
+- **Always sorted A–Z:** Removed the Sort A–Z / Sort Recent toggle button from the top bar; movies and shows always sort alphabetically (ignoring leading "The / A / An", with episodes ordered Season → Episode).
+- **Netflix-style TV show stacking:** When 2+ matched episodes share the same TMDB show ID, they collapse behind one layered poster with an episode count badge (`2 eps`, `3 eps`). Single episodes remain direct one-click cards and automatically unstack when deleting down to 1 episode.
+- **Episodes picker & safe Delete:** Clicking a stacked show poster (or the Hero `Episodes` button, which replaces `Delete` for stacked shows) opens a scrollable episode picker ordered Season → Episode with per-episode **Play / Info / Delete** buttons.
+- **Last-played memory:** Remembers the last played episode per TV show so Hero `▶ Play` queues it directly (`Last played · Season X, Episode Y · Title`), highlights it inside the Episodes picker, and returns focus cleanly after exiting the player.
+- **Clearer card labels:** Stacked shows display `3 eps`, single TV episodes display `S1 E1`, and movies/local clips display runtime.
 
 ## v3.4.1 changes (build fix)
 - Restored the missing `loadVideoThumbnail`, `setRetrieverSource`, and `detectSubtitles` helpers (with sidecar subtitle matching in the movie folder and `Subs/` / `Subtitles/` subfolders plus fallback to `hasEmbeddedSubtitles`) and added `import android.media.ThumbnailUtils`.

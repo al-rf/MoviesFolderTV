@@ -1,6 +1,22 @@
-# Wiesflix (Movies TV app) v4.3
+# Wiesflix (Movies TV app) v4.5
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.5 changes (Netflix-style title logos, rapid-scroll backdrop fix, motion polish & cleaner chrome)
+- **Fixed rapid-scrolling background image bug:** Added a 110ms scroll debounce so intermediate cards never queue wasted decodes, promoted any mid-fade front frame onto the back layer before starting the next crossfade (eliminating the snap-back flash), smoothly faded the ambient glow instead of snapping visibility, and scaled the `RGB_565` backdrop cache adaptively (6–14 MB).
+- **Netflix-style Hero title logos:** Automatically fetches transparent raster title logos from TMDB (`/movie/{id}/images` and `/tv/{id}/images`) for both new and already-cached titles (skips SVGs and overly dark logos so readability over dark scrims stays crisp, falling back cleanly to the refined `32sp` white title typography).
+- **Polished animations & unified dialog design:** Upgraded motion curves to a smooth ease-out `PathInterpolator(0.22, 1, 0.36, 1)`, added subtle Ken Burns settle on backdrop changes, staggered hero content swaps, smooth bottom category shelf transitions, subtle scale/fade entrances across Info / Episodes / Delete dialogs, and unified dialog surfaces (`#121216`, `16dp` corners, `#2B2B36` hairline border).
+- **Auto-hide `"Internal & USB · N files"` subtitle:** The library count subtitle under **Wiesflix** now fades out alongside the storage meters and **Refresh** button while browsing, and fades right back in when navigating up to the header (always visible when empty or awaiting permission).
+- **Cleaner bottom `TV Shows` count:** Removed the episode count next to `TV Shows` so it displays only the distinct show count, matching `Movies` and `Other`.
+- **Small cleanup:** Updated Android app launcher label from `"Movies"` to `"Wiesflix"` and removed the dead unused `formatDuration()` helper. (Preserves the complete v4.4 `.avi` TCL player fix.)
+
+## Previous v4.4 changes
+## v4.4 changes (Fixed AVI TCL player launch & intent-filter resolution)
+- **Fixed v4.2/v4.3 `.avi` MIME regression:** Previously, `openInTclPlayer()` looped over MIME types on an explicit `setClassName()` intent, so Android always launched iteration #1 (non-standard `"video/avi"`) and never tried `"video/x-msvideo"` or `"video/*"`. Now `.avi` always uses standard `"video/x-msvideo"` first.
+- **Added `<queries>` for `com.tcl.ui_mediaCenter`:** Enables Android 11+ (`targetSdk = 32`) package visibility so `openInTclPlayer()` can resolve TCL’s real declared `<intent-filter>` MIME type and entry activity strictly inside `com.tcl.ui_mediaCenter` (never any external player), falling back cleanly to `VideoPlayerActivity` with canonical `file://` + standard MIME.
+- **Cleaner handoff to TCL’s decoder:** Calls `stopHoverPreview()` before launching playback so background `MediaMetadataRetriever` threads don't compete for the file/decoder, guards `;` in `buildTclFileUri()`, only sets `FLAG_GRANT_READ_URI_PERMISSION` on `content://` URIs, omits unnecessary `FLAG_ACTIVITY_NEW_TASK` on Activity-to-Activity launches, and passes guessed MIME types to `MediaScannerConnection.scanFile()` so `.avi`/`.divx`/`.xvid` index accurately.
+
+## Previous v4.3 changes
 
 ## v4.3 changes (Cleaner hero metadata & auto-hiding Refresh button)
 - **Cleaner Hero metadata (year + runtime + resolution):** Removed file size and file type from the Hero bar and added the release year there instead (e.g. `1998 · 1h 35m · 1080p` for movies/episodes, `2007 · 18 episodes · 1080p` for TV shows).

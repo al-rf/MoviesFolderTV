@@ -17,11 +17,15 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <queries>
+        <package android:name="com.tcl.ui_mediaCenter" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:banner="@drawable/tv_banner_art"
         android:icon="@mipmap/ic_launcher"
-        android:label="Movies"
+        android:label="Wiesflix"
         android:requestLegacyExternalStorage="true"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar">

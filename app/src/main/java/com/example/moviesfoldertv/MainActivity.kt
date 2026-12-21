@@ -43,6 +43,7 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.text.format.DateFormat
+import android.util.AndroidRuntimeException
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
@@ -50,7 +51,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.Window
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -188,6 +189,8 @@ class MainActivity : Activity() {
     private val lastSelectedInShelf = mutableMapOf<ShelfCategory, Int>()
     private lateinit var subtitle: TextView
     private lateinit var heroSection: LinearLayout
+    private lateinit var heroTitleSlot: FrameLayout
+    private lateinit var heroTitleLogo: ImageView
     private lateinit var heroTitle: TextView
     private lateinit var heroSubtitle: TextView
     private lateinit var heroMetaText: TextView
@@ -264,7 +267,10 @@ class MainActivity : Activity() {
     private val previewToken = AtomicInteger(0)
     private val ambientGeneration = AtomicInteger(0)
     private val backdropGeneration = AtomicInteger(0)
-    private val focusInterpolator = DecelerateInterpolator()
+    private val logoGeneration = AtomicInteger(0)
+    private val focusInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private var backdropDebounceRunnable: Runnable? = null
+    private var currentHeroKey: String? = null
     private val videoMetaCache = ConcurrentHashMap<String, VideoMeta>()
     private val tmdbAttemptedThisSession = ConcurrentHashMap.newKeySet<String>()
     private lateinit var tmdbStore: TmdbMetadataStore
@@ -280,9 +286,19 @@ class MainActivity : Activity() {
         }
     }
 
-    // Small RGB_565 cache (~2-3 full-size 1280x720 backdrops) to keep RAM usage low on TCL TVs.
+    // Adaptive RGB_565 backdrop cache (6–14 MB) to eliminate thrashing during rapid browsing.
     private val bgBackdropCache: LruCache<String, Bitmap> by lazy {
-        object : LruCache<String, Bitmap>(6144) {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 10L).toInt().coerceIn(6144, 14336)
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
+
+    // Compact cache for transparent TMDB title logos (Netflix-style hero wordmarks).
+    private val logoCache: LruCache<String, Bitmap> by lazy {
+        object : LruCache<String, Bitmap>(4096) {
             override fun sizeOf(key: String, value: Bitmap): Int {
                 return (value.allocationByteCount / 1024).coerceAtLeast(1)
             }
@@ -503,6 +519,8 @@ class MainActivity : Activity() {
         hideStorageRunnable?.let { mainHandler.removeCallbacks(it) }
         hideStorageRunnable = null
         ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        backdropDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        backdropDebounceRunnable = null
         regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::ambientBackdropBack.isInitialized) ambientBackdropBack.animate().cancel()
         if (::ambientBackdropFront.isInitialized) ambientBackdropFront.animate().cancel()
@@ -530,6 +548,9 @@ class MainActivity : Activity() {
         previewToken.incrementAndGet()
         ambientGeneration.incrementAndGet()
         backdropGeneration.incrementAndGet()
+        logoGeneration.incrementAndGet()
+        backdropDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        backdropDebounceRunnable = null
         stopFolderWatchers()
         usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
         usbMountRunnable = null
@@ -552,6 +573,7 @@ class MainActivity : Activity() {
         thumbnailCache.evictAll()
         tmdbArtCache.evictAll()
         bgBackdropCache.evictAll()
+        logoCache.evictAll()
         previewCache.evictAll()
         super.onDestroy()
     }
@@ -650,6 +672,7 @@ class MainActivity : Activity() {
             textSize = 12f
             setTextColor(0xFFD4D4D8.toInt())
             setPadding(0, dp(1), 0, 0)
+            alpha = 0f
             setShadowLayer(8f, 0f, 1f, 0xCC000000.toInt())
         }
         titleCol.addView(titleText)
@@ -830,14 +853,36 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        heroTitleSlot = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        heroTitleLogo = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+            maxHeight = dp(76)
+            maxWidth = dp(460)
+            visibility = View.GONE
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         heroTitle = TextView(this).apply {
-            textSize = 30f
+            textSize = 32f
+            letterSpacing = -0.015f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(0xFFFAFAFA.toInt())
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setShadowLayer(12f, 0f, 3f, 0xCC000000.toInt())
+            setShadowLayer(14f, 0f, 3f, 0xCC000000.toInt())
         }
+        heroTitleSlot.addView(
+            heroTitleLogo,
+            FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.BOTTOM)
+        )
+        heroTitleSlot.addView(
+            heroTitle,
+            FrameLayout.LayoutParams(-1, -2, Gravity.START or Gravity.BOTTOM)
+        )
         heroSubtitle = TextView(this).apply {
             textSize = 15f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -957,7 +1002,7 @@ class MainActivity : Activity() {
         heroActions.addView(heroEpisodesBtn, LinearLayout.LayoutParams(-2, dp(42)))
         heroActions.addView(heroDeleteBtn, LinearLayout.LayoutParams(-2, dp(42)))
 
-        heroSection.addView(heroTitle)
+        heroSection.addView(heroTitleSlot, LinearLayout.LayoutParams(-1, -2))
         heroSection.addView(heroSubtitle)
         heroSection.addView(heroMetaRow)
         heroSection.addView(heroOverview)
@@ -1062,14 +1107,22 @@ class MainActivity : Activity() {
         if (visible) {
             storageWidget.animate().cancel()
             refreshButton.animate().cancel()
+            if (::subtitle.isInitialized) {
+                subtitle.animate().cancel()
+                subtitle.animate()
+                    .alpha(1f)
+                    .setDuration(200L)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            }
             storageWidget.animate()
                 .alpha(1f)
-                .setDuration(180L)
+                .setDuration(200L)
                 .setInterpolator(focusInterpolator)
                 .start()
             refreshButton.animate()
                 .alpha(1f)
-                .setDuration(180L)
+                .setDuration(200L)
                 .setInterpolator(focusInterpolator)
                 .start()
         } else {
@@ -1080,14 +1133,22 @@ class MainActivity : Activity() {
                 ) {
                     storageWidget.animate().cancel()
                     refreshButton.animate().cancel()
+                    if (::subtitle.isInitialized) {
+                        subtitle.animate().cancel()
+                        subtitle.animate()
+                            .alpha(0f)
+                            .setDuration(240L)
+                            .setInterpolator(focusInterpolator)
+                            .start()
+                    }
                     storageWidget.animate()
                         .alpha(0f)
-                        .setDuration(220L)
+                        .setDuration(240L)
                         .setInterpolator(focusInterpolator)
                         .start()
                     refreshButton.animate()
                         .alpha(0f)
-                        .setDuration(220L)
+                        .setDuration(240L)
                         .setInterpolator(focusInterpolator)
                         .start()
                 }
@@ -1354,10 +1415,11 @@ class MainActivity : Activity() {
     }
 
     private fun animateFocus(view: View, focused: Boolean, targetScale: Float, focusedElevationDp: Int) {
+        view.animate().cancel()
         view.animate()
             .scaleX(if (focused) targetScale else 1f)
             .scaleY(if (focused) targetScale else 1f)
-            .setDuration(140L)
+            .setDuration(if (focused) 185L else 150L)
             .setInterpolator(focusInterpolator)
             .start()
         view.elevation = if (focused) dp(focusedElevationDp).toFloat() else 0f
@@ -2349,7 +2411,8 @@ class MainActivity : Activity() {
             mainHandler.postDelayed({ finishOnce() }, SCAN_TIMEOUT_MS)
 
             val paths = files.map { it.absolutePath }.toTypedArray()
-            MediaScannerConnection.scanFile(this, paths, null) { _, _ ->
+            val mimeTypes = files.map { guessMimeType(it.name) }.toTypedArray()
+            MediaScannerConnection.scanFile(this, paths, mimeTypes) { _, _ ->
                 if (remaining.decrementAndGet() <= 0) {
                     finishOnce()
                 }
@@ -2778,12 +2841,7 @@ class MainActivity : Activity() {
         // Build refined bottom navigation tabs (only non-empty categories shown)
         nonEmptyCategories.forEachIndexed { idx, category ->
             val entriesInShelf = groupedByCategory[category].orEmpty()
-            val fileCountInShelf = entriesInShelf.sumOf { it.items.size }
-            val countText = if (category == ShelfCategory.TV && fileCountInShelf != entriesInShelf.size) {
-                "${entriesInShelf.size} · ${fileCountInShelf} eps"
-            } else {
-                "${entriesInShelf.size}"
-            }
+            val countText = "${entriesInShelf.size}"
             categoryTabLabels[category] = category.title to countText
             val tabView = TextView(this).apply {
                 id = View.generateViewId()
@@ -3046,6 +3104,92 @@ class MainActivity : Activity() {
         heroInfoBtn.visibility = if (isMatched) View.VISIBLE else View.GONE
         heroEpisodesBtn.visibility = if (displayEntry.isGroupedShow) View.VISIBLE else View.GONE
         heroDeleteBtn.visibility = if (displayEntry.isGroupedShow) View.GONE else View.VISIBLE
+
+        val heroKey = displayEntry.groupKey
+        val entryChanged = heroKey != currentHeroKey
+        currentHeroKey = heroKey
+        updateHeroLogoFor(entry, fallbackTitle = heroTitle.text?.toString().orEmpty())
+        if (entryChanged) {
+            animateHeroSwap()
+        }
+    }
+
+    private fun animateHeroSwap() {
+        val views = listOf(heroTitleSlot, heroSubtitle, heroOverview)
+        val startY = dp(9).toFloat()
+        for ((idx, v) in views.withIndex()) {
+            if (v.visibility != View.VISIBLE) continue
+            v.animate().cancel()
+            v.alpha = 0.2f
+            v.translationY = startY
+            v.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(idx * 22L)
+                .setDuration(230L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        }
+    }
+
+    private fun updateHeroLogoFor(entry: TmdbMetadataStore.TmdbEntry?, fallbackTitle: String) {
+        if (!::heroTitleLogo.isInitialized || !::heroTitle.isInitialized) return
+        val logoFile = if (entry != null && entry.matched && entry.logoFile.isNotEmpty()) entry.logoFile else ""
+        if (logoFile.isEmpty()) {
+            logoGeneration.incrementAndGet()
+            heroTitleLogo.animate().cancel()
+            heroTitleLogo.tag = null
+            heroTitleLogo.setImageDrawable(null)
+            heroTitleLogo.visibility = View.GONE
+            heroTitleLogo.alpha = 0f
+            heroTitle.visibility = View.VISIBLE
+            return
+        }
+
+        heroTitleLogo.contentDescription = fallbackTitle
+        val cached = logoCache.get(logoFile)?.takeIf { !it.isRecycled }
+        if (cached != null) {
+            logoGeneration.incrementAndGet()
+            heroTitleLogo.tag = logoFile
+            heroTitleLogo.setImageBitmap(cached)
+            heroTitleLogo.visibility = View.VISIBLE
+            heroTitleLogo.alpha = 1f
+            heroTitle.visibility = View.GONE
+            return
+        }
+
+        // Keep crisp text title visible until the PNG wordmark finishes decoding.
+        if (heroTitleLogo.tag != logoFile) {
+            heroTitleLogo.animate().cancel()
+            heroTitleLogo.visibility = View.GONE
+            heroTitleLogo.alpha = 0f
+            heroTitle.visibility = View.VISIBLE
+        }
+
+        val gen = logoGeneration.incrementAndGet()
+        val reqW = dp(460)
+        val reqH = dp(76)
+        tmdbExecutor.execute {
+            if (gen != logoGeneration.get() || isFinishing || isDestroyed) return@execute
+            val bmp = tmdbStore.loadLogoBitmap(entry, reqW, reqH) ?: return@execute
+            if (!bmp.isRecycled) {
+                logoCache.put(logoFile, bmp)
+            }
+            mainHandler.post {
+                if (gen != logoGeneration.get() || isFinishing || isDestroyed || bmp.isRecycled) return@post
+                heroTitleLogo.tag = logoFile
+                heroTitleLogo.setImageBitmap(bmp)
+                heroTitleLogo.alpha = 0f
+                heroTitleLogo.visibility = View.VISIBLE
+                heroTitle.visibility = View.GONE
+                heroTitleLogo.animate().cancel()
+                heroTitleLogo.animate()
+                    .alpha(1f)
+                    .setDuration(240L)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            }
+        }
     }
 
     private fun categoryTabDrawable(active: Boolean, focused: Boolean): LayerDrawable {
@@ -3118,7 +3262,24 @@ class MainActivity : Activity() {
         val targetShelf = renderedShelves.firstOrNull { it.category == category } ?: return
         activeCategory = category
         for (sr in renderedShelves) {
-            sr.container.visibility = if (sr.category == category) View.VISIBLE else View.GONE
+            if (sr.category == category) {
+                val wasHidden = sr.container.visibility != View.VISIBLE
+                sr.container.visibility = View.VISIBLE
+                if (wasHidden) {
+                    sr.container.animate().cancel()
+                    sr.container.alpha = 0f
+                    sr.container.translationY = dp(10).toFloat()
+                    sr.container.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(220L)
+                        .setInterpolator(focusInterpolator)
+                        .start()
+                }
+            } else {
+                sr.container.animate().cancel()
+                sr.container.visibility = View.GONE
+            }
         }
         val remembered = (lastSelectedInShelf[category] ?: 0).coerceIn(0, targetShelf.cardRefs.lastIndex)
         val targetRef = targetShelf.cardRefs[remembered]
@@ -3963,24 +4124,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun formatDuration(durationMs: Long): String {
-        val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
-        val hours = totalSeconds / 3600L
-        val minutes = (totalSeconds % 3600L) / 60L
-        val seconds = totalSeconds % 60L
-        return if (hours > 0L) {
-            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
-        } else {
-            String.format(Locale.US, "%d:%02d", minutes, seconds)
-        }
-    }
-
     private fun buildTclFileUri(file: File): Uri {
         val rawPath = file.absolutePath
         // Many TCL MediaPlayer builds read uri.toString() directly instead of uri.getPath().
         // Passing raw "file://<path>" avoids broken %20/%5B/%5D/%26 escapes on filenames with
         // spaces, brackets, or ampersands, while keeping Uri.fromFile() for #, ?, or %.
-        return if (rawPath.contains('#') || rawPath.contains('?') || rawPath.contains('%')) {
+        return if (rawPath.contains('#') || rawPath.contains('?') || rawPath.contains('%') || rawPath.contains(';')) {
             Uri.fromFile(file)
         } else {
             Uri.parse("file://$rawPath")
@@ -3999,7 +4148,31 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildTclIntent(
+        uri: Uri,
+        mime: String,
+        explicitActivity: Boolean = true,
+        newTask: Boolean = false
+    ): Intent {
+        return Intent(Intent.ACTION_VIEW).apply {
+            if (explicitActivity) {
+                setClassName(TCL_PACKAGE, TCL_ACTIVITY)
+            } else {
+                setPackage(TCL_PACKAGE)
+            }
+            setDataAndType(uri, mime)
+            if (uri.scheme == "content") {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (newTask) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
     private fun openInTclPlayer(item: VideoItem) {
+        // Release any active hover-preview MediaMetadataRetriever before handing off to TCL's decoder.
+        stopHoverPreview()
         val tmdbEntry = entryForItem(item)
         lastFocusedPath = item.path
         saveLastPlayed(item, tmdbEntry)
@@ -4016,59 +4189,83 @@ class MainActivity : Activity() {
         }
 
         val ext = item.name.substringAfterLast('.', "").lowercase(Locale.US)
-        val primaryMime = if (item.mime.isBlank() || item.mime == "application/octet-stream" || !item.mime.startsWith("video/")) {
-            guessMimeType(item.name)
-        } else {
-            item.mime
+        val rawItemMime = item.mime.trim().lowercase(Locale.US)
+        val primaryMime = when {
+            ext == "avi" -> "video/x-msvideo"
+            rawItemMime.isEmpty() || rawItemMime == "application/octet-stream" || !rawItemMime.startsWith("video/") -> {
+                guessMimeType(item.name)
+            }
+            else -> rawItemMime
         }
 
-        // Build ordered MIME candidates for the exact same TCL built-in player activity.
-        // AVI containers are often matched inconsistently across TCL firmware builds.
+        // Standard MIME first (fixes v4.2/v4.3 overriding AVI with non-standard "video/avi" on explicit intents).
         val mimeCandidates = linkedSetOf<String>()
+        mimeCandidates.add(primaryMime)
         if (ext == "avi" || ext == "divx" || ext == "xvid") {
-            mimeCandidates.add("video/avi")
             mimeCandidates.add("video/x-msvideo")
+            mimeCandidates.add("video/avi")
             mimeCandidates.add("video/msvideo")
             mimeCandidates.add("video/divx")
         }
-        mimeCandidates.add(primaryMime)
         mimeCandidates.add("video/*")
 
         val fileUri = buildTclFileUri(file)
-        var lastError: Exception? = null
+        val launchAttempts = mutableListOf<Intent>()
 
-        // Primary: clean ACTION_VIEW with raw file:// URI directly to TCL's built-in player.
-        for (candidateMime in mimeCandidates) {
-            val tclIntent = Intent(Intent.ACTION_VIEW).apply {
-                setClassName(TCL_PACKAGE, TCL_ACTIVITY)
-                setDataAndType(fileUri, candidateMime)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // 1) Resolve strictly against com.tcl.ui_mediaCenter's real manifest <intent-filter>s
+        //    (requires <queries> on Android 11+). Never routes to any external player or home browser.
+        fun findBestTclIntent(uri: Uri): Intent? {
+            for (candidateMime in mimeCandidates) {
+                val probe = buildTclIntent(uri, candidateMime, explicitActivity = false)
+                val matches = try {
+                    packageManager.queryIntentActivities(probe, 0)
+                        .filter { it.activityInfo?.packageName == TCL_PACKAGE }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val best = matches.firstOrNull { it.activityInfo.name == TCL_ACTIVITY }
+                    ?: matches.firstOrNull {
+                        val n = it.activityInfo.name.lowercase(Locale.US)
+                        n.contains("video") || n.contains("player")
+                    }
+                if (best != null) {
+                    probe.setClassName(best.activityInfo.packageName, best.activityInfo.name)
+                    return probe
+                }
             }
-            try {
-                startActivity(tclIntent)
-                return
-            } catch (e: Exception) {
-                lastError = e
-            }
+            return null
         }
 
-        // Last-resort retry on the exact same TCL player activity via MediaStore URI if available.
+        findBestTclIntent(fileUri)?.let { launchAttempts.add(it) }
+
+        // 2) Direct explicit launch to TCL VideoPlayerActivity with canonical file:// + standard MIME.
+        val explicitPrimary = buildTclIntent(fileUri, primaryMime, explicitActivity = true)
+        if (launchAttempts.none { it.component == explicitPrimary.component && it.data == explicitPrimary.data && it.type == explicitPrimary.type }) {
+            launchAttempts.add(explicitPrimary)
+        }
+
+        // 3) If a MediaStore content:// URI exists, add it ONLY if com.tcl.ui_mediaCenter declares
+        //    a matching video/player activity for it (strictly after file:// attempts).
         val contentUri = item.uri
         if (contentUri != null) {
-            for (candidateMime in listOf(primaryMime, "video/*").distinct()) {
-                val tclContentIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setClassName(TCL_PACKAGE, TCL_ACTIVITY)
-                    setDataAndType(contentUri, candidateMime)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
+            findBestTclIntent(contentUri)?.let { launchAttempts.add(it) }
+        }
+
+        var lastError: Exception? = null
+        for (intent in launchAttempts) {
+            try {
+                startActivity(intent)
+                return
+            } catch (e: AndroidRuntimeException) {
                 try {
-                    startActivity(tclContentIntent)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
                     return
-                } catch (e: Exception) {
-                    lastError = e
+                } catch (retryErr: Exception) {
+                    lastError = retryErr
                 }
+            } catch (e: Exception) {
+                lastError = e
             }
         }
 
@@ -4100,8 +4297,8 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(16).toFloat()
-                setColor(0xFF141418.toInt())
-                setStroke(dp(1), 0xFF2B2B34.toInt())
+                setColor(0xFF121216.toInt())
+                setStroke(dp(1), 0xFF2B2B36.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -4346,6 +4543,7 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+        animateDialogEnter(panel)
         playBtn.post { playBtn.requestFocus() }
     }
 
@@ -4363,13 +4561,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setColor(0xFF121216.toInt())
                 setStroke(dp(1), 0xFF2B2B36.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
                 }
             }
             clipToOutline = true
@@ -4909,6 +5107,7 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+        animateDialogEnter(panel)
         (initialFocusView ?: closeBtn).post { (initialFocusView ?: closeBtn).requestFocus() }
     }
 
@@ -4922,9 +5121,9 @@ class MainActivity : Activity() {
             setPadding(dp(26), dp(24), dp(26), dp(24))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(0xFF141418.toInt())
-                setStroke(dp(1), 0xFF27272E.toInt())
+                cornerRadius = dp(16).toFloat()
+                setColor(0xFF121216.toInt())
+                setStroke(dp(1), 0xFF2B2B36.toInt())
             }
         }
 
@@ -5057,7 +5256,23 @@ class MainActivity : Activity() {
         }
         dialog.setContentView(wrapper)
         dialog.show()
+        animateDialogEnter(panel)
         cancelBtn.post { cancelBtn.requestFocus() }
+    }
+
+    private fun animateDialogEnter(panel: View) {
+        panel.alpha = 0f
+        panel.scaleX = 0.96f
+        panel.scaleY = 0.96f
+        panel.translationY = dp(8).toFloat()
+        panel.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(210L)
+            .setInterpolator(focusInterpolator)
+            .start()
     }
 
     private fun deleteVideo(item: VideoItem, nextFocusPath: String?) {
@@ -5519,11 +5734,16 @@ class MainActivity : Activity() {
             gradientRadius = radiusPx
         }
 
+        val backdropActive = currentBackdropFile != null
         ambientGlowBack.animate().setListener(null).cancel()
-        ambientGlowBack.alpha = 1f
+        ambientGlowBack.alpha = if (backdropActive) 0f else 1f
         ambientGlowFront.animate().setListener(null).cancel()
         ambientGlowFront.background = glowDrawable
         ambientGlowFront.alpha = 0f
+        if (backdropActive) {
+            ambientGlowBack.background = glowDrawable
+            return
+        }
         ambientGlowFront.animate()
             .alpha(1f)
             .setDuration(420L)
@@ -5553,6 +5773,28 @@ class MainActivity : Activity() {
         return Color.rgb(r, g, b)
     }
 
+    private fun setAmbientGlowSuppressed(suppressed: Boolean) {
+        val targetAlpha = if (suppressed) 0f else 1f
+        if (::ambientGlowBack.isInitialized) {
+            ambientGlowBack.visibility = View.VISIBLE
+            ambientGlowBack.animate().setListener(null).cancel()
+            ambientGlowBack.animate()
+                .alpha(targetAlpha)
+                .setDuration(if (suppressed) 320L else 380L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        }
+        if (::ambientGlowFront.isInitialized) {
+            ambientGlowFront.visibility = View.VISIBLE
+            ambientGlowFront.animate().setListener(null).cancel()
+            ambientGlowFront.animate()
+                .alpha(if (suppressed) 0f else ambientGlowFront.alpha)
+                .setDuration(260L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        }
+    }
+
     private fun scheduleBackdropFor(item: VideoItem?, durationMs: Long, force: Boolean = false) {
         if (!::ambientBackdropBack.isInitialized || !::ambientBackdropFront.isInitialized) return
         val entry = if (item != null) lookupTmdbEntry(item, durationMs) else null
@@ -5561,87 +5803,124 @@ class MainActivity : Activity() {
         } else {
             null
         }
-        val hasVisibleBackdrop = ambientBackdropBack.drawable != null && ambientBackdropBack.alpha > 0f
+        val hasVisibleBackdrop =
+            (ambientBackdropBack.drawable != null && ambientBackdropBack.alpha > 0f) ||
+            (ambientBackdropFront.drawable != null && ambientBackdropFront.alpha > 0f)
         if (!force && backdropFile == currentBackdropFile) return
         if (force && backdropFile == null && !hasVisibleBackdrop && currentBackdropFile == null) return
+
+        backdropDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        backdropDebounceRunnable = null
+
+        val delayMs = if (force || currentBackdropFile == null) 0L else 110L
         val gen = backdropGeneration.incrementAndGet()
+        val task = Runnable {
+            backdropDebounceRunnable = null
+            if (gen != backdropGeneration.get() || isFinishing || isDestroyed) return@Runnable
 
-        if (backdropFile == null) {
-            currentBackdropFile = null
-            ambientGlowBack.visibility = View.VISIBLE
-            ambientGlowFront.visibility = View.VISIBLE
-            ambientBackdropFront.animate().setListener(null).cancel()
-            ambientBackdropFront.animate()
-                .alpha(0f)
-                .setDuration(320L)
-                .setInterpolator(focusInterpolator)
-                .setListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (gen == backdropGeneration.get()) {
-                            ambientBackdropFront.setImageDrawable(null)
+            if (backdropFile == null) {
+                currentBackdropFile = null
+                setAmbientGlowSuppressed(false)
+                ambientBackdropFront.animate().setListener(null).cancel()
+                ambientBackdropFront.animate()
+                    .alpha(0f)
+                    .setDuration(300L)
+                    .setInterpolator(focusInterpolator)
+                    .setListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (gen == backdropGeneration.get()) {
+                                ambientBackdropFront.setImageDrawable(null)
+                                ambientBackdropFront.scaleX = 1f
+                                ambientBackdropFront.scaleY = 1f
+                            }
+                            ambientBackdropFront.animate().setListener(null)
                         }
-                        ambientBackdropFront.animate().setListener(null)
-                    }
-                })
-                .start()
-            ambientBackdropBack.animate().setListener(null).cancel()
-            ambientBackdropBack.animate()
-                .alpha(0f)
-                .setDuration(360L)
-                .setInterpolator(focusInterpolator)
-                .setListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (gen == backdropGeneration.get()) {
-                            ambientBackdropBack.setImageDrawable(null)
+                    })
+                    .start()
+                ambientBackdropBack.animate().setListener(null).cancel()
+                ambientBackdropBack.animate()
+                    .alpha(0f)
+                    .setDuration(340L)
+                    .setInterpolator(focusInterpolator)
+                    .setListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (gen == backdropGeneration.get()) {
+                                ambientBackdropBack.setImageDrawable(null)
+                                ambientBackdropBack.scaleX = 1f
+                                ambientBackdropBack.scaleY = 1f
+                            }
+                            ambientBackdropBack.animate().setListener(null)
                         }
-                        ambientBackdropBack.animate().setListener(null)
-                    }
-                })
-                .start()
-            return
-        }
-
-        val cachedBg = bgBackdropCache.get(backdropFile)?.takeIf { !it.isRecycled }
-        if (cachedBg != null) {
-            currentBackdropFile = backdropFile
-            crossfadeBackdrop(cachedBg, gen)
-            return
-        }
-
-        val targetW = maxOf(contentFrame.width, dp(960)).coerceAtMost(1280)
-        val targetH = maxOf(contentFrame.height, dp(540)).coerceAtMost(720)
-        tmdbExecutor.execute {
-            if (gen != backdropGeneration.get() || isFinishing || isDestroyed) return@execute
-            val bmp = tmdbStore.loadArtworkBitmap(entry, targetW, targetH, Bitmap.Config.RGB_565)
-                ?: return@execute
-            if (!bmp.isRecycled) {
-                bgBackdropCache.put(backdropFile, bmp)
+                    })
+                    .start()
+                return@Runnable
             }
-            mainHandler.post {
-                if (gen != backdropGeneration.get() || isFinishing || isDestroyed || bmp.isRecycled) return@post
+
+            val cachedBg = bgBackdropCache.get(backdropFile)?.takeIf { !it.isRecycled }
+            if (cachedBg != null) {
                 currentBackdropFile = backdropFile
-                crossfadeBackdrop(bmp, gen)
+                crossfadeBackdrop(cachedBg, gen)
+                return@Runnable
             }
+
+            val targetW = maxOf(contentFrame.width, dp(960)).coerceAtMost(1280)
+            val targetH = maxOf(contentFrame.height, dp(540)).coerceAtMost(720)
+            tmdbExecutor.execute {
+                if (gen != backdropGeneration.get() || isFinishing || isDestroyed) return@execute
+                val bmp = tmdbStore.loadArtworkBitmap(entry, targetW, targetH, Bitmap.Config.RGB_565)
+                    ?: return@execute
+                if (!bmp.isRecycled) {
+                    bgBackdropCache.put(backdropFile, bmp)
+                }
+                mainHandler.post {
+                    if (gen != backdropGeneration.get() || isFinishing || isDestroyed || bmp.isRecycled) return@post
+                    currentBackdropFile = backdropFile
+                    crossfadeBackdrop(bmp, gen)
+                }
+            }
+        }
+        backdropDebounceRunnable = task
+        if (delayMs == 0L) {
+            task.run()
+        } else {
+            mainHandler.postDelayed(task, delayMs)
         }
     }
 
     private fun crossfadeBackdrop(bitmap: Bitmap, gen: Int) {
         ambientBackdropBack.animate().setListener(null).cancel()
         ambientBackdropFront.animate().setListener(null).cancel()
-        if (ambientBackdropBack.drawable == null || ambientBackdropBack.alpha == 0f) {
+
+        // Promote any mid-fade front frame to back BEFORE swapping front — prevents snap-back flash!
+        val frontDrawable = ambientBackdropFront.drawable
+        if (frontDrawable != null && ambientBackdropFront.alpha >= 0.15f) {
+            ambientBackdropBack.setImageDrawable(frontDrawable)
+            ambientBackdropBack.alpha = 1f
+            ambientBackdropBack.scaleX = ambientBackdropFront.scaleX
+            ambientBackdropBack.scaleY = ambientBackdropFront.scaleY
+            ambientBackdropFront.setImageDrawable(null)
+            ambientBackdropFront.alpha = 0f
+            ambientBackdropFront.scaleX = 1f
+            ambientBackdropFront.scaleY = 1f
+        }
+
+        if (ambientBackdropBack.drawable == null || ambientBackdropBack.alpha <= 0.01f) {
             ambientBackdropBack.setImageBitmap(bitmap)
             ambientBackdropBack.alpha = 0f
+            ambientBackdropBack.scaleX = 1.035f
+            ambientBackdropBack.scaleY = 1.035f
             ambientBackdropFront.setImageDrawable(null)
             ambientBackdropFront.alpha = 0f
             ambientBackdropBack.animate()
                 .alpha(1f)
-                .setDuration(420L)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(520L)
                 .setInterpolator(focusInterpolator)
                 .setListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         if (gen == backdropGeneration.get() && currentBackdropFile != null) {
-                            ambientGlowBack.visibility = View.INVISIBLE
-                            ambientGlowFront.visibility = View.INVISIBLE
+                            setAmbientGlowSuppressed(true)
                         }
                         ambientBackdropBack.animate().setListener(null)
                     }
@@ -5649,22 +5928,30 @@ class MainActivity : Activity() {
                 .start()
             return
         }
+
         ambientBackdropBack.alpha = 1f
         ambientBackdropFront.setImageBitmap(bitmap)
         ambientBackdropFront.alpha = 0f
+        ambientBackdropFront.scaleX = 1.035f
+        ambientBackdropFront.scaleY = 1.035f
         ambientBackdropFront.animate()
             .alpha(1f)
-            .setDuration(420L)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(460L)
             .setInterpolator(focusInterpolator)
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     if (gen == backdropGeneration.get() && !isFinishing && !isDestroyed && !bitmap.isRecycled) {
                         ambientBackdropBack.setImageBitmap(bitmap)
                         ambientBackdropBack.alpha = 1f
+                        ambientBackdropBack.scaleX = 1f
+                        ambientBackdropBack.scaleY = 1f
                         ambientBackdropFront.setImageDrawable(null)
                         ambientBackdropFront.alpha = 0f
-                        ambientGlowBack.visibility = View.INVISIBLE
-                        ambientGlowFront.visibility = View.INVISIBLE
+                        ambientBackdropFront.scaleX = 1f
+                        ambientBackdropFront.scaleY = 1f
+                        setAmbientGlowSuppressed(true)
                     }
                     ambientBackdropFront.animate().setListener(null)
                 }

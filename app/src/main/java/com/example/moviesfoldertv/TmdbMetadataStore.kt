@@ -47,6 +47,8 @@ class TmdbMetadataStore(context: Context) {
         val endEpisode: Int = 0,
         val episodeTitle: String = "",
         val posterFile: String = "",
+        val logoFile: String = "",
+        val logoChecked: Boolean = false,
         val matcherVersion: Int = MATCHER_VERSION
     )
 
@@ -100,6 +102,7 @@ class TmdbMetadataStore(context: Context) {
         private const val IMG_BACKDROP_BASE = "https://image.tmdb.org/t/p/w1280"
         private const val IMG_STILL_BASE = "https://image.tmdb.org/t/p/w780"
         private const val IMG_POSTER_BASE = "https://image.tmdb.org/t/p/w342"
+        private const val IMG_LOGO_BASE = "https://image.tmdb.org/t/p/w500"
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 6_000
         private const val RETRY_UNMATCHED_AFTER_MS = 24L * 60L * 60L * 1000L
@@ -228,6 +231,7 @@ class TmdbMetadataStore(context: Context) {
         for (entry in cache.values) {
             if (entry.artworkFile.isNotEmpty()) referenced.add(entry.artworkFile)
             if (entry.posterFile.isNotEmpty()) referenced.add(entry.posterFile)
+            if (entry.logoFile.isNotEmpty()) referenced.add(entry.logoFile)
         }
         for (file in files) {
             if (!file.isFile) continue
@@ -278,6 +282,18 @@ class TmdbMetadataStore(context: Context) {
         return decodeSampledFile(file, targetW, targetH, config)
     }
 
+    fun loadLogoBitmap(
+        entry: TmdbEntry?,
+        targetW: Int,
+        targetH: Int,
+        config: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
+        if (entry == null || !entry.matched || entry.logoFile.isEmpty()) return null
+        val file = File(artDir, entry.logoFile)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return decodeSampledFile(file, targetW, targetH, config)
+    }
+
     @Synchronized
     fun findCachedForFile(filename: String, sizeBytes: Long): TmdbEntry? {
         val prefix = "${filename.lowercase(Locale.US)}:$sizeBytes:"
@@ -290,6 +306,7 @@ class TmdbMetadataStore(context: Context) {
         val removed = cache.remove(key) ?: return
         deleteArtworkIfUnused(removed.artworkFile)
         deleteArtworkIfUnused(removed.posterFile)
+        deleteArtworkIfUnused(removed.logoFile)
         saveToDisk()
     }
 
@@ -303,6 +320,7 @@ class TmdbMetadataStore(context: Context) {
             val removed = cache.remove(k) ?: continue
             if (removed.artworkFile.isNotEmpty()) orphanFiles.add(removed.artworkFile)
             if (removed.posterFile.isNotEmpty()) orphanFiles.add(removed.posterFile)
+            if (removed.logoFile.isNotEmpty()) orphanFiles.add(removed.logoFile)
         }
         for (art in orphanFiles) {
             deleteArtworkIfUnused(art)
@@ -312,7 +330,7 @@ class TmdbMetadataStore(context: Context) {
 
     private fun deleteArtworkIfUnused(filename: String) {
         if (filename.isEmpty()) return
-        val stillUsed = cache.values.any { it.artworkFile == filename || it.posterFile == filename }
+        val stillUsed = cache.values.any { it.artworkFile == filename || it.posterFile == filename || it.logoFile == filename }
         if (!stillUsed) {
             try {
                 File(artDir, filename).delete()
@@ -344,17 +362,27 @@ class TmdbMetadataStore(context: Context) {
             if (existing.matched) {
                 val artExists = existing.artworkFile.isEmpty() || File(artDir, existing.artworkFile).exists()
                 val posterExists = existing.posterFile.isNotEmpty() && File(artDir, existing.posterFile).exists()
+                val logoExists = existing.logoFile.isNotEmpty() && File(artDir, existing.logoFile).exists()
                 if (artExists && posterExists) {
-                    if (existing.mediaType == "tv" && existing.showName.isNotEmpty() && existing.displayTitle.contains(" · S")) {
-                        val cleaned = existing.copy(displayTitle = existing.showName)
-                        putAndSave(key, cleaned)
-                        return cleaned
+                    var current = existing
+                    if (current.mediaType == "tv" && current.showName.isNotEmpty() && current.displayTitle.contains(" · S")) {
+                        current = current.copy(displayTitle = current.showName)
+                        putAndSave(key, current)
                     }
-                    return existing
+                    // Lightweight logo backfill for existing cached items (fetched once; misses stored).
+                    if ((!current.logoChecked || (current.logoFile.isNotEmpty() && !logoExists)) && current.tmdbId > 0) {
+                        return backfillLogo(key, current)
+                    }
+                    return current
                 }
                 // Lightweight poster backfill for v3.0/v3.1 cached items (no re-search, keeps backdrop).
                 if (artExists && !posterExists && existing.tmdbId > 0) {
-                    return backfillPoster(key, existing) ?: existing
+                    val backfilled = backfillPoster(key, existing) ?: existing
+                    return if (!backfilled.logoChecked && backfilled.tmdbId > 0) {
+                        backfillLogo(key, backfilled)
+                    } else {
+                        backfilled
+                    }
                 }
             } else {
                 // Retry automatically on matcher upgrades (e.g. apostrophe & multi-episode fixes in v3.9)
@@ -422,6 +450,7 @@ class TmdbMetadataStore(context: Context) {
         val movieId = winner.candidate.id
         val (backdropFile, isBackdrop) = downloadMovieBackdrop(movieId, winner.backdropPath)
         val posterFile = downloadPosterFile("${movieId}_ps342.jpg", winner.posterPath)
+        val (logoFile, logoChecked) = resolveAndDownloadLogo(movieId, isTv = false)
         val displayTitle = winner.title.trim()
 
         val entry = TmdbEntry(
@@ -441,7 +470,9 @@ class TmdbMetadataStore(context: Context) {
             overview = winner.overview,
             director = winner.director,
             cast = winner.cast,
-            posterFile = posterFile
+            posterFile = posterFile,
+            logoFile = logoFile,
+            logoChecked = logoChecked
         )
         putAndSave(key, entry)
         return entry
@@ -860,6 +891,7 @@ class TmdbMetadataStore(context: Context) {
                 episodeStillPath = ""
             )
             val posterFile = downloadPosterFile("tv_${showOnlyCand.id}_ps342.jpg", showPoster)
+            val (logoFile, logoChecked) = resolveAndDownloadLogo(showOnlyCand.id, isTv = true)
             val showYear = showDetails?.optString("first_air_date", "")?.take(4)?.toIntOrNull() ?: showOnlyCand.year
             val entry = TmdbEntry(
                 matched = true,
@@ -884,7 +916,9 @@ class TmdbMetadataStore(context: Context) {
                 episodeNumber = tvQuery.episode,
                 endEpisode = endEp ?: 0,
                 episodeTitle = tvQuery.episodeTitleHint,
-                posterFile = posterFile
+                posterFile = posterFile,
+                logoFile = logoFile,
+                logoChecked = logoChecked
             )
             putAndSave(key, entry)
             return entry
@@ -992,6 +1026,7 @@ class TmdbMetadataStore(context: Context) {
             episodeStillPath = epStill
         )
         val posterFile = downloadPosterFile("tv_${bestCand.id}_ps342.jpg", showPoster)
+        val (logoFile, logoChecked) = resolveAndDownloadLogo(bestCand.id, isTv = true)
 
         val entry = TmdbEntry(
             matched = true,
@@ -1016,7 +1051,9 @@ class TmdbMetadataStore(context: Context) {
             episodeNumber = bestEpisodeNum,
             endEpisode = bestEndEpisodeNum,
             episodeTitle = epTitle,
-            posterFile = posterFile
+            posterFile = posterFile,
+            logoFile = logoFile,
+            logoChecked = logoChecked
         )
         putAndSave(key, entry)
         return entry
@@ -1173,6 +1210,152 @@ class TmdbMetadataStore(context: Context) {
         )
         putAndSave(key, updated)
         return updated
+    }
+
+    private fun backfillLogo(key: String, existing: TmdbEntry): TmdbEntry {
+        val isTv = existing.mediaType == "tv"
+        val (logoFile, checked) = resolveAndDownloadLogo(existing.tmdbId, isTv)
+        if (!checked) return existing
+        if (existing.logoChecked && existing.logoFile == logoFile) return existing
+        val updated = existing.copy(
+            logoFile = logoFile,
+            logoChecked = true
+        )
+        putAndSave(key, updated)
+        return updated
+    }
+
+    /**
+     * Fetches the best transparent raster title logo from TMDB (Netflix-style hero wordmark).
+     * Returns Pair(savedFilename, checkedSuccessfully). Transient network errors return
+     * Pair("", false) so they retry next session; confirmed misses and overly dark logos
+     * return Pair("", true) so the Hero falls back cleanly to crisp title typography.
+     */
+    private fun resolveAndDownloadLogo(tmdbId: Int, isTv: Boolean): Pair<String, Boolean> {
+        if (tmdbId <= 0) return "" to true
+        val filename = if (isTv) "logo_tv_${tmdbId}.png" else "logo_movie_${tmdbId}.png"
+        val target = File(artDir, filename)
+        if (target.exists() && target.isFile && target.length() > 256L) {
+            return filename to true
+        }
+
+        val endpoint = if (isTv) "tv" else "movie"
+        val url = "$API_BASE/$endpoint/$tmdbId/images?include_image_language=en,null"
+        val (body, code) = httpGetStringWithCode(url)
+        if (body == null) {
+            return if (code == 404) "" to true else "" to false
+        }
+        val logos = try {
+            JSONObject(body).optJSONArray("logos") ?: JSONArray()
+        } catch (_: Exception) {
+            return "" to false
+        }
+        if (logos.length() == 0) return "" to true
+
+        data class LogoCandidate(val path: String, val score: Double)
+        val ranked = mutableListOf<LogoCandidate>()
+        for (i in 0 until logos.length()) {
+            val obj = logos.optJSONObject(i) ?: continue
+            val fp = obj.optString("file_path", "").trim()
+            if (fp.isEmpty() || fp == "null") continue
+            val lower = fp.lowercase(Locale.US)
+            // Skip vector SVGs (Android BitmapFactory cannot decode SVG).
+            if (lower.endsWith(".svg")) continue
+            if (!lower.endsWith(".png") && !lower.endsWith(".webp") && !lower.endsWith(".jpg") && !lower.endsWith(".jpeg")) {
+                continue
+            }
+            val iso = obj.optString("iso_639_1", "").lowercase(Locale.US)
+            val width = obj.optInt("width", 0)
+            val height = obj.optInt("height", 0)
+            if (width < 120 || height < 24) continue
+            val aspect = if (height > 0) width.toFloat() / height.toFloat() else 0f
+            // Prefer wide horizontal wordmarks over square icons or tiny strips.
+            if (aspect < 1.15f || aspect > 8.5f) continue
+            val voteAvg = obj.optDouble("vote_average", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            val voteCount = obj.optInt("vote_count", 0)
+            var score = when (iso) {
+                "en" -> 100.0
+                "null", "" -> 60.0
+                else -> 20.0
+            }
+            if (lower.endsWith(".png")) score += 18.0
+            else if (lower.endsWith(".webp")) score += 12.0
+            if (aspect in 1.6f..5.5f) score += 12.0
+            score += (voteAvg * 4.0) + minOf(voteCount, 12) * 1.5
+            ranked.add(LogoCandidate(fp, score))
+        }
+        if (ranked.isEmpty()) return "" to true
+
+        ranked.sortByDescending { it.score }
+        var hadNetworkFailure = false
+        for (cand in ranked.take(4)) {
+            val bytes = httpGetBytes("$IMG_LOGO_BASE${cand.path}")
+            if (bytes == null || bytes.size < 256) {
+                hadNetworkFailure = true
+                continue
+            }
+            // Reject logos whose opaque pixels are too dark to read over dark hero scrims.
+            val checkBmp = try {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            val readable = isLogoReadableOnDark(checkBmp)
+            val hasAlpha = checkBmp.hasAlpha()
+            try {
+                checkBmp.recycle()
+            } catch (_: Exception) {
+            }
+            if (!readable || !hasAlpha) {
+                continue
+            }
+            return try {
+                val tmp = File(artDir, "$filename.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                filename to true
+            } catch (_: Exception) {
+                "" to false
+            }
+        }
+        return if (hadNetworkFailure) "" to false else "" to true
+    }
+
+    private fun isLogoReadableOnDark(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return false
+        val stepX = maxOf(1, w / 48)
+        val stepY = maxOf(1, h / 24)
+        var opaqueCount = 0
+        var lumSum = 0.0
+        var brightCount = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val a = (px ushr 24) and 0xFF
+                if (a >= 100) {
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    opaqueCount++
+                    lumSum += lum
+                    if (lum >= 120.0) brightCount++
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        if (opaqueCount < 8) return false
+        val meanLum = lumSum / opaqueCount
+        val brightRatio = brightCount.toDouble() / opaqueCount
+        return meanLum >= 62.0 || brightRatio >= 0.28
     }
 
     private fun searchMovies(query: String, year: Int?): JSONArray? {
@@ -1672,6 +1855,8 @@ class TmdbMetadataStore(context: Context) {
                     endEpisode = obj.optInt("endEpisode", 0),
                     episodeTitle = obj.optString("episodeTitle", ""),
                     posterFile = obj.optString("posterFile", ""),
+                    logoFile = obj.optString("logoFile", ""),
+                    logoChecked = obj.optBoolean("logoChecked", false),
                     matcherVersion = obj.optInt("matcherVersion", 1)
                 ).let { entry ->
                     // Upgrade v3.1 "Show Name · S01E02" titles to clean pure show names offline.
@@ -1717,6 +1902,8 @@ class TmdbMetadataStore(context: Context) {
                         put("endEpisode", v.endEpisode)
                         put("episodeTitle", v.episodeTitle)
                         put("posterFile", v.posterFile)
+                        put("logoFile", v.logoFile)
+                        put("logoChecked", v.logoChecked)
                         put("matcherVersion", v.matcherVersion)
                     }
                 )

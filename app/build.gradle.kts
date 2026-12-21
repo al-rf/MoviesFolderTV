@@ -30,8 +30,8 @@ android {
         applicationId = "com.example.moviesfoldertv"
         minSdk = 23
         targetSdk = 32
-        versionCode = 44
-        versionName = "4.12"
+        versionCode = 45
+        versionName = "4.13"
         buildConfigField("String", "TMDB_API_KEY", "\"$escapedTmdbKey\"")
     }
 

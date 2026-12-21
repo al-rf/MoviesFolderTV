@@ -1,6 +1,15 @@
-# Wiesflix (Movies TV app) v4.12
+# Wiesflix (Movies TV app) v4.13
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.13 changes (Unclipped concentric card borders & conditional carousel scrolling)
+- **Fixed card corner artifacts at the root:** Moved `borderView` out of `frontWrap`'s `clipToOutline` hierarchy to an unclipped sibling right above `frontWrap`, and replaced `GradientDrawable.setStroke()` with a custom `CardBorderDrawable` built from concentric `EVEN_ODD` rounded-rect paths sharing the exact same arc center as the card clip.
+  - The focused `3dp` gold border wraps `1dp` outside `frontWrap`'s clipped artwork edge so zero pixels or anti-aliasing fringes can ever poke out, and neither border edge gets chopped or stair-stepped by `clipToOutline`.
+  - Idle and selected `1dp` hairlines sit cleanly flush with the same `0.5px` seam cover, and `applyPosterModeToCard()` resizes the sibling border whenever a fallback card upgrades to a TMDB poster.
+- **Conditional wrap-around shelf carousel:** When a shelf is genuinely wider than the screen (excluding the loop marker itself, re-evaluated after layout and poster upgrades), pressing **Right** past the last movie wraps straight to the first movie—and **Left** from the first wraps straight to the last—with zero extra view duplication. Shorter shelves that fit on screen stay non-wrapping.
+- **Subtle wrap indicator:** Added a quiet vertical gold hairline + `↻ Start` marker after the final card on carousel-enabled shelves, plus a subtle `↻ Back to start` / `↻ Jumped to end` cue tucked on the right edge of the bottom category bar whenever you cycle around.
+
+## Previous v4.12 changes
 
 ## v4.12 changes (Animated Wiesflix wordmark on startup & idle, smoother idle fade-out)
 - **Kept app icon & `WIESFLIX` wordmark visible during idle full-screen mode:** Added a soft top-left corner shade (`idleBrandScrim`) that fades in gently over bright artwork while leaving the square icon and wordmark anchored cleanly at the top-left (secondary header controls still fade away).

@@ -22,6 +22,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
@@ -111,7 +112,9 @@ class MainActivity : Activity() {
         val hintLabel: TextView,
         val rowScroll: HorizontalScrollView,
         val rowList: LinearLayout,
-        val cardRefs: MutableList<PosterCardRef> = mutableListOf()
+        val cardRefs: MutableList<PosterCardRef> = mutableListOf(),
+        var wrapMarker: View? = null,
+        var isCarouselEnabled: Boolean = false
     )
 
     private data class StorageSource(
@@ -211,6 +214,7 @@ class MainActivity : Activity() {
     private lateinit var brandIconFrame: FrameLayout
     private lateinit var brandWordmark: WiesflixWordmarkView
     private lateinit var idleBrandScrim: View
+    private lateinit var carouselWrapHint: TextView
     private lateinit var heroSection: LinearLayout
     private lateinit var heroTitleSlot: FrameLayout
     private lateinit var heroTitleLogo: ImageView
@@ -376,6 +380,7 @@ class MainActivity : Activity() {
     private var logoDebounceRunnable: Runnable? = null
     private var ensureVisibleRunnable: Runnable? = null
     private var focusLostCheckRunnable: Runnable? = null
+    private var wrapHintHideRunnable: Runnable? = null
     private var categoryIndicatorAnimator: ValueAnimator? = null
     private var idleShowcaseRunnable: Runnable? = null
     private var idleKenBurnsAnimator: ValueAnimator? = null
@@ -441,6 +446,7 @@ class MainActivity : Activity() {
         private const val BACKDROP_REST_SCALE = 1.045f
         private const val BACKDROP_PARALLAX_DP = 22
         private const val CARD_CORNER_RADIUS_DP = 10
+        private const val CARD_BORDER_OUTSET_DP = 1
         private const val CARD_FOCUS_SCALE = 1.075f
         private const val CARD_FOCUS_ELEVATION_DP = 18
         private const val IDLE_SHOWCASE_DELAY_MS = 25_000L
@@ -611,6 +617,12 @@ class MainActivity : Activity() {
         ensureVisibleRunnable = null
         focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
         focusLostCheckRunnable = null
+        wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        wrapHintHideRunnable = null
+        if (::carouselWrapHint.isInitialized) {
+            carouselWrapHint.animate().cancel()
+            carouselWrapHint.alpha = 0f
+        }
         categoryIndicatorAnimator?.cancel()
         categoryIndicatorAnimator = null
         idleShowcaseRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -658,6 +670,12 @@ class MainActivity : Activity() {
         ensureVisibleRunnable = null
         focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
         focusLostCheckRunnable = null
+        wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        wrapHintHideRunnable = null
+        if (::carouselWrapHint.isInitialized) {
+            carouselWrapHint.animate().cancel()
+            carouselWrapHint.alpha = 0f
+        }
         categoryIndicatorAnimator?.cancel()
         categoryIndicatorAnimator = null
         idleShowcaseRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1303,6 +1321,27 @@ class MainActivity : Activity() {
                 topMargin = -dp(1)
             }
         )
+        carouselWrapHint = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xDDFDE68A.toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(0xB814141A.toInt())
+                setStroke(dp(1), 0x44F9BA17)
+            }
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        categoryTabsHost.addView(
+            carouselWrapHint,
+            FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                rightMargin = dp(40)
+            }
+        )
         categoryBarShell.addView(categoryTabsHost, LinearLayout.LayoutParams(-1, dp(42)))
         foreground.addView(categoryBarShell, LinearLayout.LayoutParams(-1, dp(43)))
 
@@ -1642,24 +1681,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun thumbBorderDrawable(focused: Boolean, selected: Boolean = false): GradientDrawable {
+    private fun thumbBorderDrawable(focused: Boolean, selected: Boolean = false): Drawable {
         val strokeColor = when {
             focused -> ACCENT_GOLD
             selected -> 0x88F9BA17.toInt()
             else -> 0x26FFFFFF
         }
-        val strokeWidth = if (focused) dp(3) else dp(1)
-        val outerRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat()
-        // GradientDrawable insets strokes by strokeWidth/2 and keeps cornerRadius on the inset path,
-        // so subtracting half the stroke aligns the outer border curve identically with frontWrap's outline.
-        val strokeCornerRadius = (outerRadiusPx - strokeWidth * 0.5f).coerceAtLeast(0f)
+        val outsetPx = dp(CARD_BORDER_OUTSET_DP).toFloat()
+        val strokeWidthPx = dp(if (focused) 3 else 1).toFloat()
+        val cardRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat()
+        // Focused 3dp gold border wraps 1dp outside frontWrap's clipToOutline boundary so zero card
+        // pixels or anti-aliasing fringes can ever poke out; idle/selected 1dp hairline sits flush
+        // (0.5px overlap) on the exact same concentric corner center point.
+        val outerInsetPx = if (focused) 0f else (outsetPx - 0.5f).coerceAtLeast(0f)
+        val outerRadiusPx = cardRadiusPx + (outsetPx - outerInsetPx)
         val fill = if (focused) 0x0CFFFFFF else Color.TRANSPARENT
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = strokeCornerRadius
-            setColor(fill)
-            setStroke(strokeWidth, strokeColor)
-        }
+        return CardBorderDrawable(
+            outerRadiusPx = outerRadiusPx,
+            outerInsetPx = outerInsetPx,
+            strokeWidthPx = strokeWidthPx,
+            strokeColor = strokeColor,
+            fillColor = fill
+        )
     }
 
     private fun borderDrawableForState(state: Int): Drawable {
@@ -1811,6 +1854,10 @@ class MainActivity : Activity() {
         // frontWrap carries the rounded ViewOutlineProvider, so elevating it too renders the rounded gold halo.
         if (ref.frontWrap.elevation != targetElev) {
             ref.frontWrap.elevation = targetElev
+        }
+        // Keep the unclipped sibling borderView lifted cleanly above frontWrap without casting a second shadow.
+        if (ref.borderView.elevation != targetElev) {
+            ref.borderView.elevation = targetElev
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val spotColor = if (focused && focusedElevationDp >= 10) 0xCCF9BA17.toInt() else 0xFF000000.toInt()
@@ -3384,8 +3431,54 @@ class MainActivity : Activity() {
                 rowList.addView(ref.cardView, lp)
             }
 
+            val wrapMarker = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                addView(
+                    View(this@MainActivity).apply {
+                        background = GradientDrawable(
+                            GradientDrawable.Orientation.TOP_BOTTOM,
+                            intArrayOf(0x00F9BA17, 0x66F9BA17, 0x00F9BA17)
+                        )
+                    },
+                    LinearLayout.LayoutParams(dp(1), dp(74)).apply {
+                        rightMargin = dp(10)
+                    }
+                )
+                addView(
+                    LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        addView(TextView(this@MainActivity).apply {
+                            text = "↻"
+                            textSize = 15f
+                            setTextColor(0xBBFFE699.toInt())
+                            gravity = Gravity.CENTER
+                        })
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Start"
+                            textSize = 9.5f
+                            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                            setTextColor(0x88A1A1AA.toInt())
+                            gravity = Gravity.CENTER
+                        })
+                    },
+                    LinearLayout.LayoutParams(-2, -2)
+                )
+            }
+            shelfRef.wrapMarker = wrapMarker
+            rowList.addView(wrapMarker, LinearLayout.LayoutParams(dp(50), dp(180)))
+
             renderedShelves.add(shelfRef)
             shelfHost.addView(shelfBlock, FrameLayout.LayoutParams(-1, -1))
+            rowScroll.post {
+                if (!isFinishing && !isDestroyed) {
+                    refreshShelfCarouselState(shelfRef)
+                }
+            }
         }
 
         val matchIndex = if (targetKey != null) {
@@ -3731,6 +3824,13 @@ class MainActivity : Activity() {
                 .setDuration(1550L)
                 .setInterpolator(idleEaseInterpolator)
                 .start()
+        }
+
+        wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        wrapHintHideRunnable = null
+        if (::carouselWrapHint.isInitialized) {
+            carouselWrapHint.animate().cancel()
+            carouselWrapHint.alpha = 0f
         }
 
         // Start the calm Netflix-style WIESFLIX -> W -> erase -> write -> unfold idle loop.
@@ -4125,6 +4225,11 @@ class MainActivity : Activity() {
         }
         updateCategoryTabStyles()
         rebuildRowFocusChain()
+        targetShelf.rowScroll.post {
+            if (!isFinishing && !isDestroyed) {
+                refreshShelfCarouselState(targetShelf)
+            }
+        }
         if (focusCards) {
             targetRef.cardView.post {
                 if (!isFinishing && !isDestroyed) {
@@ -4133,6 +4238,89 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun refreshShelfCarouselState(shelf: ShelfRef) {
+        val cards = shelf.cardRefs
+        val marker = shelf.wrapMarker
+        val enabled = if (cards.size < 2) {
+            false
+        } else {
+            val viewportW = shelf.rowScroll.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            var cardsOnlyW = shelf.rowList.paddingLeft + shelf.rowList.paddingRight + (cards.size - 1) * dp(14)
+            for (r in cards) {
+                val cw = r.cardView.width.takeIf { it > 0 } ?: (r.cardView.layoutParams?.width ?: dp(120))
+                cardsOnlyW += cw
+            }
+            cardsOnlyW > viewportW + dp(12)
+        }
+        val changed = shelf.isCarouselEnabled != enabled
+        shelf.isCarouselEnabled = enabled
+        if (marker != null) {
+            val desiredVis = if (enabled) View.VISIBLE else View.GONE
+            if (marker.visibility != desiredVis) {
+                marker.visibility = desiredVis
+            }
+        }
+        val lastCardLp = cards.lastOrNull()?.cardView?.layoutParams as? LinearLayout.LayoutParams
+        val desiredLastMargin = if (enabled) dp(14) else 0
+        if (lastCardLp != null && lastCardLp.rightMargin != desiredLastMargin) {
+            lastCardLp.rightMargin = desiredLastMargin
+            cards.last().cardView.layoutParams = lastCardLp
+        }
+        if (changed) {
+            rebuildRowFocusChain()
+        }
+    }
+
+    private fun wrapShelfFocus(shelf: ShelfRef, toStart: Boolean) {
+        if (!shelf.isCarouselEnabled || shelf.cardRefs.size < 2) return
+        val targetRef = if (toStart) shelf.cardRefs.first() else shelf.cardRefs.last()
+        targetRef.cardView.requestFocus()
+        ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
+        ensureVisibleRunnable = null
+        val hScroll = shelf.rowScroll
+        val targetScrollX = if (toStart) {
+            0
+        } else {
+            (shelf.rowList.width - hScroll.width).coerceAtLeast(0)
+        }
+        hScroll.scrollTo(targetScrollX, 0)
+        hScroll.post {
+            if (!isFinishing && !isDestroyed && targetRef.cardView.parent != null) {
+                val settledX = if (toStart) 0 else (shelf.rowList.width - hScroll.width).coerceAtLeast(0)
+                hScroll.scrollTo(settledX, 0)
+            }
+        }
+        showCarouselWrapHint(toStart)
+    }
+
+    private fun showCarouselWrapHint(toStart: Boolean) {
+        if (!::carouselWrapHint.isInitialized) return
+        wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        wrapHintHideRunnable = null
+        carouselWrapHint.text = if (toStart) "↻  Back to start" else "↻  Jumped to end"
+        carouselWrapHint.animate().cancel()
+        if (carouselWrapHint.alpha < 0.99f) {
+            carouselWrapHint.animate()
+                .alpha(1f)
+                .setDuration(140L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        }
+        val hideTask = Runnable {
+            wrapHintHideRunnable = null
+            if (!isFinishing && !isDestroyed && ::carouselWrapHint.isInitialized) {
+                carouselWrapHint.animate().cancel()
+                carouselWrapHint.animate()
+                    .alpha(0f)
+                    .setDuration(420L)
+                    .setInterpolator(idleEaseInterpolator)
+                    .start()
+            }
+        }
+        wrapHintHideRunnable = hideTask
+        mainHandler.postDelayed(hideTask, 1050L)
     }
 
     private fun updateActiveFocusAnchors(shelf: ShelfRef?) {
@@ -4211,8 +4399,16 @@ class MainActivity : Activity() {
                 val card = cards[i].cardView
                 card.nextFocusUpId = heroPlayBtn.id
                 card.nextFocusDownId = downTabId ?: card.id
-                card.nextFocusLeftId = if (i == 0) card.id else cards[i - 1].cardView.id
-                card.nextFocusRightId = if (i == cards.lastIndex) card.id else cards[i + 1].cardView.id
+                card.nextFocusLeftId = when {
+                    i > 0 -> cards[i - 1].cardView.id
+                    shelf.isCarouselEnabled && cards.size >= 2 -> cards.last().cardView.id
+                    else -> card.id
+                }
+                card.nextFocusRightId = when {
+                    i < cards.lastIndex -> cards[i + 1].cardView.id
+                    shelf.isCarouselEnabled && cards.size >= 2 -> cards.first().cardView.id
+                    else -> card.id
+                }
             }
         }
     }
@@ -4417,12 +4613,26 @@ class MainActivity : Activity() {
         }
         frontWrap.addView(inner, FrameLayout.LayoutParams(-1, -1))
 
+        card.addView(frontWrap, FrameLayout.LayoutParams(frontWidth, dp(180), Gravity.BOTTOM or Gravity.START))
+
+        val borderOutsetPx = dp(CARD_BORDER_OUTSET_DP)
         val borderView = View(this).apply {
             background = borderDrawableForState(0)
+            outlineProvider = null
+            translationZ = 1f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        frontWrap.addView(borderView, FrameLayout.LayoutParams(-1, -1))
-        card.addView(frontWrap, FrameLayout.LayoutParams(frontWidth, dp(180), Gravity.BOTTOM or Gravity.START))
+        card.addView(
+            borderView,
+            FrameLayout.LayoutParams(
+                frontWidth + borderOutsetPx * 2,
+                dp(180) + borderOutsetPx * 2,
+                Gravity.BOTTOM or Gravity.START
+            ).apply {
+                leftMargin = -borderOutsetPx
+                bottomMargin = -borderOutsetPx
+            }
+        )
 
         val ref = PosterCardRef(
             displayEntry = displayEntry,
@@ -4448,6 +4658,24 @@ class MainActivity : Activity() {
             } else {
                 openInTclPlayer(displayEntry.primaryItem)
             }
+        }
+        card.setOnKeyListener { _, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val shelf = renderedShelves.firstOrNull { it.category == displayEntry.category }
+                if (shelf != null && shelf.isCarouselEnabled && shelf.cardRefs.size >= 2) {
+                    val isFirst = shelf.cardRefs.first().cardView === card
+                    val isLast = shelf.cardRefs.last().cardView === card
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && isLast) {
+                        wrapShelfFocus(shelf, toStart = true)
+                        return@setOnKeyListener true
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && isFirst) {
+                        wrapShelfFocus(shelf, toStart = false)
+                        return@setOnKeyListener true
+                    }
+                }
+            }
+            false
         }
         card.setOnFocusChangeListener { _, focused ->
             if (focused) {
@@ -4497,6 +4725,13 @@ class MainActivity : Activity() {
                 frontLp.width = frontW
                 ref.frontWrap.layoutParams = frontLp
             }
+            val borderOutsetPx = dp(CARD_BORDER_OUTSET_DP)
+            val borderLp = ref.borderView.layoutParams as? FrameLayout.LayoutParams
+            val targetBorderW = frontW + borderOutsetPx * 2
+            if (borderLp != null && borderLp.width != targetBorderW) {
+                borderLp.width = targetBorderW
+                ref.borderView.layoutParams = borderLp
+            }
             val b1Lp = ref.stackBack1.layoutParams as? FrameLayout.LayoutParams
             if (b1Lp != null && b1Lp.width != frontW) {
                 b1Lp.width = frontW
@@ -4513,6 +4748,14 @@ class MainActivity : Activity() {
                 ref.cardView.layoutParams = lp
             }
             inner.requestLayout()
+            val ownerShelf = renderedShelves.firstOrNull { it.category == ref.displayEntry.category }
+            if (ownerShelf != null) {
+                ownerShelf.rowScroll.post {
+                    if (!isFinishing && !isDestroyed) {
+                        refreshShelfCarouselState(ownerShelf)
+                    }
+                }
+            }
             if (ref.cardView.hasFocus()) {
                 ensureVisibleWithMargin(ref.cardView)
             }
@@ -7760,6 +8003,99 @@ class MainActivity : Activity() {
                     canvas.restore()
                 }
             }
+        }
+    }
+
+
+    // Crisp hardware anti-aliased rounded border drawn via EVEN_ODD concentric paths.
+    // Eliminates GradientDrawable stroke inset/corner-thickness mismatches and clipToOutline corner artifacts.
+    private class CardBorderDrawable(
+        private val outerRadiusPx: Float,
+        private val outerInsetPx: Float,
+        private val strokeWidthPx: Float,
+        private val strokeColor: Int,
+        private val fillColor: Int
+    ) : Drawable() {
+
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = strokeColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val ringPath = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
+        }
+        private val outerRect = RectF()
+        private val innerRect = RectF()
+        private var currentInnerRadius = 0f
+
+        override fun onBoundsChange(bounds: Rect) {
+            super.onBoundsChange(bounds)
+            rebuildPath(bounds)
+        }
+
+        private fun rebuildPath(b: Rect) {
+            outerRect.set(
+                b.left + outerInsetPx,
+                b.top + outerInsetPx,
+                b.right - outerInsetPx,
+                b.bottom - outerInsetPx
+            )
+            innerRect.set(
+                outerRect.left + strokeWidthPx,
+                outerRect.top + strokeWidthPx,
+                outerRect.right - strokeWidthPx,
+                outerRect.bottom - strokeWidthPx
+            )
+            val maxOuterR = (kotlin.math.min(outerRect.width(), outerRect.height()) * 0.5f).coerceAtLeast(0f)
+            val outerR = outerRadiusPx.coerceIn(0f, maxOuterR)
+            currentInnerRadius = (outerR - strokeWidthPx).coerceAtLeast(0f)
+
+            ringPath.reset()
+            ringPath.fillType = Path.FillType.EVEN_ODD
+            if (outerRect.width() > 0f && outerRect.height() > 0f) {
+                ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            }
+            if (innerRect.width() > 0f && innerRect.height() > 0f) {
+                ringPath.addRoundRect(innerRect, currentInnerRadius, currentInnerRadius, Path.Direction.CW)
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            if (outerRect.isEmpty) {
+                rebuildPath(bounds)
+            }
+            if (fillColor != Color.TRANSPARENT && innerRect.width() > 0f && innerRect.height() > 0f) {
+                canvas.drawRoundRect(innerRect, currentInnerRadius, currentInnerRadius, fillPaint)
+            }
+            if (strokeColor != Color.TRANSPARENT && !ringPath.isEmpty) {
+                canvas.drawPath(ringPath, strokePaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            strokePaint.alpha = (Color.alpha(strokeColor) * alpha) / 255
+            fillPaint.alpha = (Color.alpha(fillColor) * alpha) / 255
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+            strokePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+
+        override fun getConstantState(): ConstantState = object : ConstantState() {
+            override fun newDrawable(): Drawable = CardBorderDrawable(
+                outerRadiusPx, outerInsetPx, strokeWidthPx, strokeColor, fillColor
+            )
+            override fun getChangingConfigurations(): Int = 0
         }
     }
 

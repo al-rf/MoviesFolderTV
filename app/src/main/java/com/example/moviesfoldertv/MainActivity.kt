@@ -21,6 +21,7 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.LayerDrawable
 import android.media.MediaCodecList
 import android.media.MediaExtractor
@@ -36,6 +37,7 @@ import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.os.StrictMode
 import android.os.storage.StorageManager
 import android.provider.MediaStore
@@ -52,6 +54,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.Window
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -148,7 +151,8 @@ class MainActivity : Activity() {
         val borderView: View,
         val badgeLabel: TextView,
         val fallbackFooter: LinearLayout,
-        val fallbackTitle: TextView
+        val fallbackTitle: TextView,
+        var borderState: Int = -1
     )
 
     private data class StorageSnapshot(
@@ -196,6 +200,7 @@ class MainActivity : Activity() {
     private lateinit var heroTitleLogo: ImageView
     private lateinit var heroTitle: TextView
     private lateinit var heroSubtitle: TextView
+    private lateinit var heroMetaRow: LinearLayout
     private lateinit var heroMetaText: TextView
     private lateinit var heroSubBadge: TextView
     private lateinit var heroTmdbBadge: TextView
@@ -351,6 +356,22 @@ class MainActivity : Activity() {
     private var suppressWatcherUntilMs = 0L
 
     private var ambientDebounceRunnable: Runnable? = null
+    private var logoDebounceRunnable: Runnable? = null
+    private var ensureVisibleRunnable: Runnable? = null
+    private var focusLostCheckRunnable: Runnable? = null
+    private var categoryIndicatorAnimator: ValueAnimator? = null
+    private var idleShowcaseRunnable: Runnable? = null
+    private var idleKenBurnsAnimator: ValueAnimator? = null
+    private var isIdleShowcaseActive = false
+    private var lastSelectAtMs: Long = 0L
+    private var lastIsRapidScroll: Boolean = false
+    private var lastBorderSelectedIdx: Int = -1
+    private var lastBorderAnyFocused: Boolean = false
+    private var borderStateDirty: Boolean = true
+    private var lastTabStyleSignature: String = ""
+    private var idleBorderConstantState: Drawable.ConstantState? = null
+    private var selectedBorderConstantState: Drawable.ConstantState? = null
+    private var focusedBorderConstantState: Drawable.ConstantState? = null
     private var currentHeaderColor: Int = BASE_BG_COLOR
     private var headerColorAnimator: ValueAnimator? = null
     private var currentBackdropFile: String? = null
@@ -402,6 +423,7 @@ class MainActivity : Activity() {
         private const val MIN_PREVIEW_DURATION_MS = 6_000L
         private const val BACKDROP_REST_SCALE = 1.045f
         private const val BACKDROP_PARALLAX_DP = 22
+        private const val IDLE_SHOWCASE_DELAY_MS = 25_000L
         private const val TAG_TMDB_ART = "tmdb_art"
         private val SORT_LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""", RegexOption.IGNORE_CASE)
         private const val TCL_PACKAGE = "com.tcl.ui_mediaCenter"
@@ -488,7 +510,27 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (!isIdleShowcaseActive && !isPaused && !isFinishing && !isDestroyed) {
+            resetIdleShowcaseTimer()
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val isVolumeKey = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+            if (!isVolumeKey) {
+                if (isIdleShowcaseActive) {
+                    exitIdleShowcase(animate = true)
+                    resetIdleShowcaseTimer()
+                    return true
+                }
+                resetIdleShowcaseTimer()
+            }
+        }
         if (event.action == KeyEvent.ACTION_DOWN && activeDialog == null && !isPaused && !isFinishing && !isDestroyed) {
             val activeEntry = renderedRows.getOrNull(selectedIndex)?.displayEntry
             val activeItem = activeEntry?.primaryItem
@@ -503,7 +545,16 @@ class MainActivity : Activity() {
                         val durNow = if (activeItem.durationMs > 0L) activeItem.durationMs else metaNow?.durationMs ?: 0L
                         val entryNow = lookupTmdbEntry(activeItem, durNow)
                         if (entryNow != null && entryNow.matched) {
-                            showMovieInfoDialog(activeItem, entryNow, durNow, metaNow?.hasSubtitles == true)
+                            val grouped = activeEntry?.isGroupedShow == true
+                            showMovieInfoDialog(
+                                activeItem,
+                                entryNow,
+                                durNow,
+                                metaNow?.hasSubtitles == true,
+                                showLevel = grouped,
+                                episodeCount = if (grouped) activeEntry!!.items.size else 0,
+                                totalSizeBytes = if (grouped) activeEntry!!.items.sumOf { it.sizeBytes } else 0L
+                            )
                             return true
                         }
                     }
@@ -533,6 +584,17 @@ class MainActivity : Activity() {
         ambientDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         backdropDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         backdropDebounceRunnable = null
+        logoDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        logoDebounceRunnable = null
+        ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
+        ensureVisibleRunnable = null
+        focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        focusLostCheckRunnable = null
+        categoryIndicatorAnimator?.cancel()
+        categoryIndicatorAnimator = null
+        idleShowcaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleShowcaseRunnable = null
+        exitIdleShowcase(animate = false)
         regroupDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::ambientBackdropBack.isInitialized) ambientBackdropBack.animate().cancel()
         if (::ambientBackdropFront.isInitialized) ambientBackdropFront.animate().cancel()
@@ -544,6 +606,7 @@ class MainActivity : Activity() {
         isPaused = false
         pauseRetrievers = false
         startEndTimeTicker()
+        resetIdleShowcaseTimer()
         if (hasReadPermission()) {
             startFolderWatchers()
         }
@@ -568,6 +631,18 @@ class MainActivity : Activity() {
         logoGeneration.incrementAndGet()
         backdropDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         backdropDebounceRunnable = null
+        logoDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        logoDebounceRunnable = null
+        ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
+        ensureVisibleRunnable = null
+        focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        focusLostCheckRunnable = null
+        categoryIndicatorAnimator?.cancel()
+        categoryIndicatorAnimator = null
+        idleShowcaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleShowcaseRunnable = null
+        idleKenBurnsAnimator?.cancel()
+        idleKenBurnsAnimator = null
         stopFolderWatchers()
         usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
         usbMountRunnable = null
@@ -710,19 +785,18 @@ class MainActivity : Activity() {
         iconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
         header.addView(iconFrame, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(13); gravity = Gravity.CENTER_VERTICAL })
 
-        val titleText = TextView(this).apply {
-            text = "Wiesflix"
-            textSize = 25f
-            letterSpacing = -0.025f
-            includeFontPadding = false
-            maxLines = 1
-            typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
-            setTextColor(0xFFFAFAFA.toInt())
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(1))
-            setShadowLayer(12f, 0f, 2f, 0xCC000000.toInt())
+        val brandWordmark = ImageView(this).apply {
+            setImageResource(R.drawable.wiesflix_wordmark)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_START
+            contentDescription = "Wiesflix"
         }
-        header.addView(titleText, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_VERTICAL })
+        header.addView(
+            brandWordmark,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(31)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+        )
 
         // Spacer pushing hidden top-bar info & controls cleanly to the right edge.
         header.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
@@ -980,7 +1054,7 @@ class MainActivity : Activity() {
             setShadowLayer(8f, 0f, 2f, 0xAA000000.toInt())
         }
 
-        val heroMetaRow = LinearLayout(this).apply {
+        heroMetaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(9), 0, 0)
@@ -1048,12 +1122,22 @@ class MainActivity : Activity() {
             minWidth = dp(112)
         }
         heroInfoBtn = makeActionButton("Info", role = ButtonRole.SECONDARY) {
-            val item = renderedRows.getOrNull(selectedIndex)?.item ?: return@makeActionButton
+            val rowRef = renderedRows.getOrNull(selectedIndex) ?: return@makeActionButton
+            val item = rowRef.item
             val metaNow = videoMetaCache[cacheKey(item)]
             val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
             val entryNow = lookupTmdbEntry(item, durNow)
             if (entryNow != null && entryNow.matched) {
-                showMovieInfoDialog(item, entryNow, durNow, metaNow?.hasSubtitles == true)
+                val grouped = rowRef.displayEntry.isGroupedShow
+                showMovieInfoDialog(
+                    item,
+                    entryNow,
+                    durNow,
+                    metaNow?.hasSubtitles == true,
+                    showLevel = grouped,
+                    episodeCount = if (grouped) rowRef.displayEntry.items.size else 0,
+                    totalSizeBytes = if (grouped) rowRef.displayEntry.items.sumOf { it.sizeBytes } else 0L
+                )
             }
         }.apply {
             id = View.generateViewId()
@@ -1536,30 +1620,86 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updatePosterSelectionBorders() {
-        val anyCardFocused = renderedRows.any { it.cardView.hasFocus() }
-        for (i in renderedRows.indices) {
-            val r = renderedRows[i]
-            val isFocused = r.cardView.hasFocus()
-            val isSelected = i == selectedIndex
-            r.borderView.background = thumbBorderDrawable(
-                focused = isFocused,
-                selected = isSelected
-            )
-            val targetAlpha = when {
-                isFocused -> 1f
-                !anyCardFocused && isSelected -> 1f
-                anyCardFocused -> 0.80f
-                else -> 0.88f
-            }
-            if (kotlin.math.abs(r.cardView.alpha - targetAlpha) > 0.01f) {
+    private fun borderDrawableForState(state: Int): Drawable {
+        val cached = when (state) {
+            2 -> focusedBorderConstantState
+            1 -> selectedBorderConstantState
+            else -> idleBorderConstantState
+        }
+        if (cached != null) return cached.newDrawable(resources)
+        val created = thumbBorderDrawable(focused = state == 2, selected = state == 1)
+        when (state) {
+            2 -> focusedBorderConstantState = created.constantState
+            1 -> selectedBorderConstantState = created.constantState
+            else -> idleBorderConstantState = created.constantState
+        }
+        return created
+    }
+
+    private fun applyCardBorderAndAlpha(
+        r: PosterCardRef,
+        isFocused: Boolean,
+        isSelected: Boolean,
+        anyCardFocused: Boolean,
+        rapid: Boolean
+    ) {
+        val desiredState = when {
+            isFocused -> 2
+            isSelected -> 1
+            else -> 0
+        }
+        if (r.borderState != desiredState) {
+            r.borderState = desiredState
+            r.borderView.background = borderDrawableForState(desiredState)
+        }
+        val targetAlpha = when {
+            isFocused -> 1f
+            !anyCardFocused && isSelected -> 1f
+            anyCardFocused -> 0.80f
+            else -> 0.88f
+        }
+        if (kotlin.math.abs(r.cardView.alpha - targetAlpha) > 0.01f) {
+            r.cardView.animate().cancel()
+            if (rapid) {
+                r.cardView.alpha = targetAlpha
+            } else {
                 r.cardView.animate()
                     .alpha(targetAlpha)
-                    .setDuration(190L)
+                    .setDuration(170L)
                     .setInterpolator(focusInterpolator)
                     .start()
             }
         }
+    }
+
+    private fun updatePosterSelectionBorders(forceFull: Boolean = false, rapid: Boolean = false) {
+        if (renderedRows.isEmpty()) return
+        val activeShelf = renderedShelves.firstOrNull { it.category == activeCategory }
+        val activeCards = activeShelf?.cardRefs ?: renderedRows
+        val anyCardFocused = activeCards.any { it.cardView.hasFocus() }
+        val prevIdx = lastBorderSelectedIdx
+        val canPatchOnlyTwo = !forceFull &&
+            !borderStateDirty &&
+            anyCardFocused == lastBorderAnyFocused &&
+            prevIdx in renderedRows.indices &&
+            prevIdx != selectedIndex
+
+        if (canPatchOnlyTwo) {
+            val prevRef = renderedRows[prevIdx]
+            applyCardBorderAndAlpha(prevRef, prevRef.cardView.hasFocus(), false, anyCardFocused, rapid)
+            if (selectedIndex in renderedRows.indices) {
+                val curRef = renderedRows[selectedIndex]
+                applyCardBorderAndAlpha(curRef, curRef.cardView.hasFocus(), true, anyCardFocused, rapid)
+            }
+        } else {
+            val curSelectedRef = renderedRows.getOrNull(selectedIndex)
+            for (r in activeCards) {
+                applyCardBorderAndAlpha(r, r.cardView.hasFocus(), r === curSelectedRef, anyCardFocused, rapid)
+            }
+        }
+        borderStateDirty = false
+        lastBorderSelectedIdx = selectedIndex
+        lastBorderAnyFocused = anyCardFocused
     }
 
     private fun animateFocus(view: View, focused: Boolean, targetScale: Float, focusedElevationDp: Int) {
@@ -1582,25 +1722,35 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun ensureVisibleWithMargin(card: View) {
-        card.post {
-            if (isFinishing || isDestroyed) return@post
-            val shelf = renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it.cardView === card } } ?: return@post
-            val hScroll = shelf.rowScroll
+    private fun ensureVisibleWithMargin(card: View, shelf: ShelfRef? = null, instant: Boolean = false) {
+        ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            ensureVisibleRunnable = null
+            if (isFinishing || isDestroyed || card.parent == null) return@Runnable
+            val targetShelf = shelf
+                ?: renderedShelves.firstOrNull { it.category == activeCategory }
+                ?: return@Runnable
+            val hScroll = targetShelf.rowScroll
             val scrollLeft = hScroll.scrollX
             val scrollWidth = hScroll.width
             if (scrollWidth > 0) {
                 val margin = dp(48)
                 val cardLeft = card.left
                 val cardRight = card.right
-                if (cardLeft - margin < scrollLeft) {
-                    hScroll.smoothScrollTo((cardLeft - margin).coerceAtLeast(0), 0)
-                } else if (cardRight + margin > scrollLeft + scrollWidth) {
-                    hScroll.smoothScrollTo((cardRight + margin - scrollWidth).coerceAtLeast(0), 0)
+                val targetX = when {
+                    cardLeft - margin < scrollLeft -> (cardLeft - margin).coerceAtLeast(0)
+                    cardRight + margin > scrollLeft + scrollWidth -> (cardRight + margin - scrollWidth).coerceAtLeast(0)
+                    else -> return@Runnable
+                }
+                if (instant) {
+                    hScroll.scrollTo(targetX, 0)
+                } else {
+                    hScroll.smoothScrollTo(targetX, 0)
                 }
             }
-            // Single visible shelf — no vertical scrolling required.
         }
+        ensureVisibleRunnable = task
+        mainHandler.post(task)
     }
 
     private fun makeActionButton(
@@ -1698,6 +1848,10 @@ class MainActivity : Activity() {
         categoryTabLabels.clear()
         renderedShelves.clear()
         renderedRows.clear()
+        borderStateDirty = true
+        lastBorderSelectedIdx = -1
+        lastBorderAnyFocused = false
+        lastTabStyleSignature = ""
         heroSection.visibility = View.GONE
         categoryBarShell.visibility = View.INVISIBLE
         shelfHost.visibility = View.INVISIBLE
@@ -2947,6 +3101,10 @@ class MainActivity : Activity() {
         categoryTabLabels.clear()
         renderedShelves.clear()
         renderedRows.clear()
+        borderStateDirty = true
+        lastBorderSelectedIdx = -1
+        lastBorderAnyFocused = false
+        lastTabStyleSignature = ""
 
         if (displayEntries.isEmpty()) {
             selectedIndex = 0
@@ -3047,6 +3205,7 @@ class MainActivity : Activity() {
             }
             val rowScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
+                isSmoothScrollingEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 setBackgroundColor(Color.TRANSPARENT)
                 clipChildren = true
@@ -3097,6 +3256,7 @@ class MainActivity : Activity() {
         updateCategoryTabStyles()
         selectItem(selectedIndex, forceBackdrop = true)
         rebuildRowFocusChain()
+        resetIdleShowcaseTimer()
 
         if (focusHeader) {
             refreshButton.post {
@@ -3157,54 +3317,67 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun selectItem(index: Int, forceBackdrop: Boolean = false) {
-        val ref = renderedRows.getOrNull(index) ?: return
+    private fun selectItem(index: Int, forceBackdrop: Boolean = false): ShelfRef? {
+        val ref = renderedRows.getOrNull(index) ?: return null
+        val nowMs = SystemClock.uptimeMillis()
+        val isRapidScroll = !forceBackdrop && lastSelectAtMs > 0L && (nowMs - lastSelectAtMs) < 170L
+        lastSelectAtMs = nowMs
+        lastIsRapidScroll = isRapidScroll
         selectedIndex = index
         val displayEntry = ref.displayEntry
-        val activeShelf = renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it === ref } }
+        val categoryChanged = displayEntry.category != activeCategory
+        val activeShelf = renderedShelves.firstOrNull { it.category == displayEntry.category }
+            ?: renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it === ref } }
         if (activeShelf != null) {
             val localIdx = activeShelf.cardRefs.indexOf(ref)
             if (localIdx >= 0) {
                 lastSelectedInShelf[activeShelf.category] = localIdx
-                updateBackdropParallax(localIdx, activeShelf.cardRefs.size)
+                updateBackdropParallax(localIdx, activeShelf.cardRefs.size, rapid = isRapidScroll)
             }
         }
-        if (activeShelf != null && activeShelf.category != activeCategory) {
+        if (categoryChanged && activeShelf != null) {
             activeCategory = activeShelf.category
+            borderStateDirty = true
             for (sr in renderedShelves) {
                 sr.container.visibility = if (sr.category == activeCategory) View.VISIBLE else View.GONE
             }
+            updateCategoryTabStyles()
         }
-        updateCategoryTabStyles()
         val item = displayEntry.primaryItem
         lastFocusedPath = item.path
         focusedRowPath = item.path
-        updateHeroFor(displayEntry)
         val meta = videoMetaCache[cacheKey(item)]
         val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
-        scheduleBackdropFor(item, dur, force = forceBackdrop)
+        val resolvedEntry = lookupTmdbEntry(item, dur)
+        updateHeroFor(displayEntry, preResolvedEntry = resolvedEntry, rapid = isRapidScroll)
+        scheduleBackdropFor(item, dur, force = forceBackdrop, preResolvedEntry = resolvedEntry)
         val ambient = meta?.ambientColor ?: 0
-        if (ambient != 0) {
-            scheduleAmbientColor(ambient)
-        } else {
-            scheduleAmbientColor(0)
-        }
+        scheduleAmbientColor(if (ambient != 0) ambient else 0)
         if (displayEntry.isGroupedShow) {
             clearFocusedEndTime()
         } else {
             setFocusedEndTime(item.path, heroEndsAt, dur)
         }
-        updatePosterSelectionBorders()
-        rebuildRowFocusChain()
+        updatePosterSelectionBorders(forceFull = categoryChanged || forceBackdrop, rapid = isRapidScroll)
+        if (categoryChanged) {
+            rebuildRowFocusChain()
+        } else {
+            updateActiveFocusAnchors(activeShelf)
+        }
+        return activeShelf
     }
 
-    private fun updateHeroFor(displayEntry: DisplayEntry) {
+    private fun updateHeroFor(
+        displayEntry: DisplayEntry,
+        preResolvedEntry: TmdbMetadataStore.TmdbEntry? = null,
+        rapid: Boolean = false
+    ) {
         val item = displayEntry.primaryItem
         val meta = videoMetaCache[cacheKey(item)]
         val dur = if (item.durationMs > 0L) item.durationMs else meta?.durationMs ?: 0L
         val wPx = if (item.widthPx > 0) item.widthPx else meta?.widthPx ?: 0
         val hPx = if (item.heightPx > 0) item.heightPx else meta?.heightPx ?: 0
-        val entry = lookupTmdbEntry(item, dur)
+        val entry = preResolvedEntry ?: lookupTmdbEntry(item, dur)
         val isMatched = entry != null && entry.matched
 
         heroTitle.text = if (displayEntry.isGroupedShow && displayEntry.showName.isNotEmpty()) {
@@ -3215,29 +3388,36 @@ class MainActivity : Activity() {
             item.cleanTitle
         }
 
-        val (rawSubText, subIsEpisode) = subtitleTextFor(item, entry)
-        val isResuming = displayEntry.isGroupedShow && lastPlayedForShow(displayEntry.tmdbId) == item.path
-        val subText = if (isResuming && rawSubText.isNotEmpty()) {
-            "Last played  ·  $rawSubText"
-        } else {
-            rawSubText
-        }
-        if (subText.isNotEmpty()) {
-            heroSubtitle.text = subText
-            heroSubtitle.setTextColor(if (subIsEpisode) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
-            heroSubtitle.ellipsize = if (subIsEpisode) TextUtils.TruncateAt.END else TextUtils.TruncateAt.MIDDLE
-            heroSubtitle.visibility = View.VISIBLE
-        } else {
+        if (displayEntry.isGroupedShow) {
+            // Keep the TV show hero strictly about the series, not the first episode.
             heroSubtitle.visibility = View.GONE
+        } else {
+            val (subText, subIsEpisode) = subtitleTextFor(item, entry)
+            if (subText.isNotEmpty()) {
+                heroSubtitle.text = subText
+                heroSubtitle.setTextColor(if (subIsEpisode) 0xFFFDE68A.toInt() else 0xFFA1A1AA.toInt())
+                heroSubtitle.ellipsize = if (subIsEpisode) TextUtils.TruncateAt.END else TextUtils.TruncateAt.MIDDLE
+                heroSubtitle.visibility = View.VISIBLE
+            } else {
+                heroSubtitle.visibility = View.GONE
+            }
         }
 
         val heroMetaLine = if (displayEntry.isGroupedShow) {
             val metaParts = mutableListOf<String>()
-            val showYear = if (isMatched) entry!!.year else 0
+            val showYear = if (isMatched) {
+                entry!!.showYear.takeIf { it > 0 } ?: entry.year
+            } else {
+                0
+            }
             if (showYear > 0) metaParts.add(showYear.toString())
             metaParts.add("${displayEntry.items.size} episodes")
-            val resLabel = formatResolution(wPx, hPx)
-            if (resLabel != null) metaParts.add(resLabel)
+            if (isMatched && entry!!.certification.isNotEmpty()) {
+                metaParts.add(entry.certification)
+            }
+            if (isMatched && entry!!.genres.isNotEmpty()) {
+                metaParts.add(entry.genres)
+            }
             metaParts.joinToString("   ·   ")
         } else {
             val year = if (isMatched) entry!!.year else 0
@@ -3246,7 +3426,7 @@ class MainActivity : Activity() {
         heroMetaText.text = heroMetaLine
         heroMetaText.visibility = if (heroMetaLine.isNotEmpty()) View.VISIBLE else View.GONE
         heroSubBadge.visibility = if (!displayEntry.isGroupedShow && meta?.hasSubtitles == true) View.VISIBLE else View.GONE
-        val cue = formatTmdbCue(entry)
+        val cue = formatTmdbCue(entry, forShow = displayEntry.isGroupedShow)
         if (cue.isNotEmpty()) {
             heroTmdbBadge.text = cue
             heroTmdbBadge.visibility = View.VISIBLE
@@ -3254,7 +3434,13 @@ class MainActivity : Activity() {
             heroTmdbBadge.visibility = View.GONE
         }
 
-        val overview = if (isMatched) entry!!.overview.trim() else ""
+        val overview = if (!isMatched) {
+            ""
+        } else if (displayEntry.isGroupedShow) {
+            entry!!.showOverview.ifEmpty { entry.overview }.trim()
+        } else {
+            entry!!.overview.trim()
+        }
         if (overview.isNotEmpty()) {
             heroOverview.text = overview
             heroOverview.visibility = View.VISIBLE
@@ -3269,32 +3455,227 @@ class MainActivity : Activity() {
         val heroKey = displayEntry.groupKey
         val entryChanged = heroKey != currentHeroKey
         currentHeroKey = heroKey
-        updateHeroLogoFor(entry, fallbackTitle = heroTitle.text?.toString().orEmpty())
+        updateHeroLogoFor(entry, fallbackTitle = heroTitle.text?.toString().orEmpty(), rapid = rapid)
         if (entryChanged) {
-            animateHeroSwap()
+            animateHeroSwap(rapid = rapid)
         }
     }
 
-    private fun animateHeroSwap() {
-        val views = listOf(heroTitleSlot, heroSubtitle, heroOverview)
-        val startY = dp(9).toFloat()
-        for ((idx, v) in views.withIndex()) {
-            if (v.visibility != View.VISIBLE) continue
+    private fun resetIdleShowcaseTimer() {
+        idleShowcaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleShowcaseRunnable = null
+        if (isPaused || isFinishing || isDestroyed) return
+        val task = Runnable {
+            idleShowcaseRunnable = null
+            if (canEnterIdleShowcase()) {
+                enterIdleShowcase()
+            } else {
+                resetIdleShowcaseTimer()
+            }
+        }
+        idleShowcaseRunnable = task
+        mainHandler.postDelayed(task, IDLE_SHOWCASE_DELAY_MS)
+    }
+
+    private fun canEnterIdleShowcase(): Boolean {
+        if (isPaused || isFinishing || isDestroyed || isIdleShowcaseActive) return false
+        if (activeDialog != null || isDeleteDialogShowing) return false
+        if (!::heroSection.isInitialized || renderedRows.isEmpty()) return false
+        if (heroSection.visibility != View.VISIBLE) return false
+        return true
+    }
+
+    private fun enterIdleShowcase() {
+        if (isIdleShowcaseActive) return
+        isIdleShowcaseActive = true
+        stopHoverPreview()
+
+        val fadeMs = 560L
+        val chromeViews = listOf(header, heroSubtitle, heroMetaRow, heroOverview, heroActions, categoryBarShell)
+        for (v in chromeViews) {
             v.animate().cancel()
-            v.alpha = 0.2f
-            v.translationY = startY
             v.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay(idx * 22L)
-                .setDuration(230L)
+                .alpha(0f)
+                .setDuration(fadeMs)
                 .setInterpolator(focusInterpolator)
                 .start()
         }
+
+        shelfHost.animate().cancel()
+        shelfHost.animate()
+            .alpha(0f)
+            .translationY(dp(18).toFloat())
+            .setDuration(fadeMs)
+            .setInterpolator(focusInterpolator)
+            .start()
+
+        backdropScrim.animate().cancel()
+        backdropScrim.animate()
+            .alpha(0.38f)
+            .setDuration(720L)
+            .setInterpolator(focusInterpolator)
+            .start()
+
+        // Gently glide the title logo/wordmark down to sit cleanly near the bottom-left edge.
+        if (::heroTitleSlot.isInitialized) {
+            val deltaY = if (heroSection.height > 0 && heroTitleSlot.bottom > 0) {
+                (heroSection.height - heroTitleSlot.bottom + dp(200)).coerceAtLeast(0).toFloat()
+            } else {
+                dp(200).toFloat()
+            }
+            heroTitleSlot.animate().cancel()
+            heroTitleSlot.animate()
+                .alpha(1f)
+                .translationY(deltaY)
+                .setDuration(680L)
+                .setInterpolator(focusInterpolator)
+                .start()
+        }
+
+        // Subtle, slow Ken Burns breathing zoom on the full-screen artwork.
+        idleKenBurnsAnimator?.cancel()
+        idleKenBurnsAnimator = ValueAnimator.ofFloat(BACKDROP_REST_SCALE, BACKDROP_REST_SCALE + 0.055f).apply {
+            duration = 14_000L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val s = anim.animatedValue as Float
+                if (::ambientBackdropBack.isInitialized && ambientBackdropBack.drawable != null) {
+                    ambientBackdropBack.scaleX = s
+                    ambientBackdropBack.scaleY = s
+                }
+                if (::ambientBackdropFront.isInitialized && ambientBackdropFront.drawable != null) {
+                    ambientBackdropFront.scaleX = s
+                    ambientBackdropFront.scaleY = s
+                }
+            }
+            start()
+        }
     }
 
-    private fun updateHeroLogoFor(entry: TmdbMetadataStore.TmdbEntry?, fallbackTitle: String) {
+    private fun exitIdleShowcase(animate: Boolean) {
+        val wasActive = isIdleShowcaseActive
+        isIdleShowcaseActive = false
+        idleKenBurnsAnimator?.cancel()
+        idleKenBurnsAnimator = null
+        if (!wasActive) return
+
+        val fadeMs = if (animate) 260L else 0L
+        val chromeViews = listOf(header, heroSubtitle, heroMetaRow, heroOverview, heroActions, categoryBarShell)
+        for (v in chromeViews) {
+            v.animate().cancel()
+            if (animate) {
+                v.animate()
+                    .alpha(1f)
+                    .setDuration(fadeMs)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            } else {
+                v.alpha = 1f
+            }
+        }
+
+        shelfHost.animate().cancel()
+        if (animate) {
+            shelfHost.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(fadeMs)
+                .setInterpolator(focusInterpolator)
+                .start()
+        } else {
+            shelfHost.alpha = 1f
+            shelfHost.translationY = 0f
+        }
+
+        backdropScrim.animate().cancel()
+        if (animate) {
+            backdropScrim.animate()
+                .alpha(1f)
+                .setDuration(fadeMs)
+                .setInterpolator(focusInterpolator)
+                .start()
+        } else {
+            backdropScrim.alpha = 1f
+        }
+
+        if (::heroTitleSlot.isInitialized) {
+            heroTitleSlot.animate().cancel()
+            if (animate) {
+                heroTitleSlot.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(fadeMs)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            } else {
+                heroTitleSlot.alpha = 1f
+                heroTitleSlot.translationY = 0f
+            }
+        }
+
+        if (::ambientBackdropBack.isInitialized) {
+            if (animate) {
+                ambientBackdropBack.animate()
+                    .scaleX(BACKDROP_REST_SCALE)
+                    .scaleY(BACKDROP_REST_SCALE)
+                    .setDuration(380L)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            } else {
+                ambientBackdropBack.scaleX = BACKDROP_REST_SCALE
+                ambientBackdropBack.scaleY = BACKDROP_REST_SCALE
+            }
+        }
+        if (::ambientBackdropFront.isInitialized) {
+            if (animate) {
+                ambientBackdropFront.animate()
+                    .scaleX(BACKDROP_REST_SCALE)
+                    .scaleY(BACKDROP_REST_SCALE)
+                    .setDuration(380L)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            } else {
+                ambientBackdropFront.scaleX = BACKDROP_REST_SCALE
+                ambientBackdropFront.scaleY = BACKDROP_REST_SCALE
+            }
+        }
+    }
+
+    private fun animateHeroSwap(rapid: Boolean) {
+        val views = listOf(heroTitleSlot, heroSubtitle, heroOverview)
+        for (v in views) {
+            v.animate().cancel()
+            v.translationY = 0f
+            if (v.visibility != View.VISIBLE) {
+                v.alpha = 1f
+                continue
+            }
+            if (rapid) {
+                // Keep hero text steady and instantly legible while holding Left/Right.
+                v.alpha = 1f
+            } else {
+                // Subtle unified pure-opacity settle (no bottom-up slide or stagger).
+                v.alpha = 0.45f
+                v.animate()
+                    .alpha(1f)
+                    .setDuration(140L)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            }
+        }
+    }
+
+    private fun updateHeroLogoFor(
+        entry: TmdbMetadataStore.TmdbEntry?,
+        fallbackTitle: String,
+        rapid: Boolean = false
+    ) {
         if (!::heroTitleLogo.isInitialized || !::heroTitle.isInitialized) return
+        logoDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        logoDebounceRunnable = null
+
         val logoFile = if (entry != null && entry.matched && entry.logoFile.isNotEmpty()) entry.logoFile else ""
         if (logoFile.isEmpty()) {
             logoGeneration.incrementAndGet()
@@ -3311,6 +3692,7 @@ class MainActivity : Activity() {
         val cached = logoCache.get(logoFile)?.takeIf { !it.isRecycled }
         if (cached != null) {
             logoGeneration.incrementAndGet()
+            heroTitleLogo.animate().cancel()
             heroTitleLogo.tag = logoFile
             heroTitleLogo.setImageBitmap(cached)
             heroTitleLogo.visibility = View.VISIBLE
@@ -3330,26 +3712,36 @@ class MainActivity : Activity() {
         val gen = logoGeneration.incrementAndGet()
         val reqW = dp(460)
         val reqH = dp(76)
-        tmdbExecutor.execute {
-            if (gen != logoGeneration.get() || isFinishing || isDestroyed) return@execute
-            val bmp = tmdbStore.loadLogoBitmap(entry, reqW, reqH) ?: return@execute
-            if (!bmp.isRecycled) {
-                logoCache.put(logoFile, bmp)
+        val decodeTask = Runnable {
+            logoDebounceRunnable = null
+            if (gen != logoGeneration.get() || isFinishing || isDestroyed) return@Runnable
+            tmdbExecutor.execute {
+                if (gen != logoGeneration.get() || isFinishing || isDestroyed) return@execute
+                val bmp = tmdbStore.loadLogoBitmap(entry, reqW, reqH) ?: return@execute
+                if (!bmp.isRecycled) {
+                    logoCache.put(logoFile, bmp)
+                }
+                mainHandler.post {
+                    if (gen != logoGeneration.get() || isFinishing || isDestroyed || bmp.isRecycled) return@post
+                    heroTitleLogo.tag = logoFile
+                    heroTitleLogo.setImageBitmap(bmp)
+                    heroTitleLogo.alpha = 0f
+                    heroTitleLogo.visibility = View.VISIBLE
+                    heroTitle.visibility = View.GONE
+                    heroTitleLogo.animate().cancel()
+                    heroTitleLogo.animate()
+                        .alpha(1f)
+                        .setDuration(180L)
+                        .setInterpolator(focusInterpolator)
+                        .start()
+                }
             }
-            mainHandler.post {
-                if (gen != logoGeneration.get() || isFinishing || isDestroyed || bmp.isRecycled) return@post
-                heroTitleLogo.tag = logoFile
-                heroTitleLogo.setImageBitmap(bmp)
-                heroTitleLogo.alpha = 0f
-                heroTitleLogo.visibility = View.VISIBLE
-                heroTitle.visibility = View.GONE
-                heroTitleLogo.animate().cancel()
-                heroTitleLogo.animate()
-                    .alpha(1f)
-                    .setDuration(240L)
-                    .setInterpolator(focusInterpolator)
-                    .start()
-            }
+        }
+        if (rapid) {
+            logoDebounceRunnable = decodeTask
+            mainHandler.postDelayed(decodeTask, 110L)
+        } else {
+            decodeTask.run()
         }
     }
 
@@ -3398,8 +3790,10 @@ class MainActivity : Activity() {
                     .setDuration(240L)
                     .setInterpolator(focusInterpolator)
                     .start()
+                categoryIndicatorAnimator?.cancel()
+                categoryIndicatorAnimator = null
                 if (startW != targetW) {
-                    ValueAnimator.ofInt(startW, targetW).apply {
+                    categoryIndicatorAnimator = ValueAnimator.ofInt(startW, targetW).apply {
                         duration = 240L
                         interpolator = focusInterpolator
                         addUpdateListener { anim ->
@@ -3414,7 +3808,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updateCategoryTabStyles() {
+    private fun updateCategoryTabStyles(force: Boolean = false) {
+        val focusedCat = visibleCategories.firstOrNull { categoryTabs[it]?.hasFocus() == true }?.name.orEmpty()
+        val sig = "${activeCategory.name}|$focusedCat|${visibleCategories.joinToString(",") { "${it.name}:${categoryTabLabels[it]?.second.orEmpty()}" }}"
+        if (!force && sig == lastTabStyleSignature) return
+        lastTabStyleSignature = sig
         for (cat in visibleCategories) {
             val tv = categoryTabs[cat] ?: continue
             val isActive = cat == activeCategory
@@ -3461,6 +3859,7 @@ class MainActivity : Activity() {
     private fun switchActiveCategory(category: ShelfCategory, focusCards: Boolean) {
         val targetShelf = renderedShelves.firstOrNull { it.category == category } ?: return
         activeCategory = category
+        borderStateDirty = true
         for (sr in renderedShelves) {
             if (sr.category == category) {
                 val wasHidden = sr.container.visibility != View.VISIBLE
@@ -3497,6 +3896,21 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun updateActiveFocusAnchors(shelf: ShelfRef?) {
+        if (renderedRows.isEmpty()) return
+        val activeShelf = shelf ?: renderedShelves.firstOrNull { it.category == activeCategory } ?: return
+        if (activeShelf.cardRefs.isEmpty()) return
+        val remembered = (lastSelectedInShelf[activeShelf.category] ?: 0).coerceIn(0, activeShelf.cardRefs.lastIndex)
+        val activeCardId = activeShelf.cardRefs[remembered].cardView.id
+        heroPlayBtn.nextFocusDownId = activeCardId
+        if (heroInfoBtn.visibility == View.VISIBLE) {
+            heroInfoBtn.nextFocusDownId = activeCardId
+        }
+        val trailingBtn = if (heroEpisodesBtn.visibility == View.VISIBLE) heroEpisodesBtn else heroDeleteBtn
+        trailingBtn.nextFocusDownId = activeCardId
+        categoryTabs[activeShelf.category]?.nextFocusUpId = activeCardId
     }
 
     private fun rebuildRowFocusChain() {
@@ -3566,10 +3980,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun formatTmdbCue(entry: TmdbMetadataStore.TmdbEntry?): String {
+    private fun formatTmdbCue(entry: TmdbMetadataStore.TmdbEntry?, forShow: Boolean = false): String {
         if (entry == null || !entry.matched) return ""
-        return if (entry.voteAverage > 0.0) {
-            String.format(Locale.US, "★ %.1f", entry.voteAverage)
+        val avg = if (forShow && entry.showVoteAverage > 0.0) entry.showVoteAverage else entry.voteAverage
+        return if (avg > 0.0) {
+            String.format(Locale.US, "★ %.1f", avg)
         } else {
             "TMDB"
         }
@@ -3794,20 +4209,31 @@ class MainActivity : Activity() {
             }
         }
         card.setOnFocusChangeListener { v, focused ->
-            borderView.background = thumbBorderDrawable(focused = focused, selected = index == selectedIndex)
             animateFocus(v, focused, targetScale = 1.075f, focusedElevationDp = 18)
             if (focused) {
-                selectItem(index)
-                ensureVisibleWithMargin(card)
+                focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                focusLostCheckRunnable = null
+                val shelfNow = selectItem(index)
+                ensureVisibleWithMargin(card, shelf = shelfNow, instant = lastIsRapidScroll)
                 val metaNow = videoMetaCache[cacheKey(item)]
                 val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                if (!isTmdbMatched(item, durNow)) {
+                if (!lastIsRapidScroll && !isTmdbMatched(item, durNow)) {
                     scheduleHoverPreview(item, thumb, previewThumb, durNow)
                 } else {
                     stopHoverPreview()
                 }
             } else {
                 if (activePreviewThumb === previewThumb) stopHoverPreview()
+                applyCardBorderAndAlpha(ref, isFocused = false, isSelected = index == selectedIndex, anyCardFocused = true, rapid = lastIsRapidScroll)
+                focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                val checkTask = Runnable {
+                    focusLostCheckRunnable = null
+                    if (!isFinishing && !isDestroyed && !renderedRows.any { it.cardView.hasFocus() }) {
+                        updatePosterSelectionBorders(forceFull = true)
+                    }
+                }
+                focusLostCheckRunnable = checkTask
+                mainHandler.post(checkTask)
             }
         }
 
@@ -4633,7 +5059,10 @@ class MainActivity : Activity() {
         entry: TmdbMetadataStore.TmdbEntry,
         durationMs: Long,
         hasSubtitles: Boolean,
-        onClose: (() -> Unit)? = null
+        onClose: (() -> Unit)? = null,
+        showLevel: Boolean = false,
+        episodeCount: Int = 0,
+        totalSizeBytes: Long = 0L
     ) {
         stopHoverPreview()
         activeDialog?.dismiss()
@@ -4726,7 +5155,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
 
-        if (isTvEpisode && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+        if (!showLevel && isTvEpisode && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
             val epLine = TmdbMetadataStore.formatEpisodeLabel(entry.seasonNumber, entry.episodeNumber, entry.episodeTitle, entry.endEpisode)
             body.addView(TextView(this).apply {
                 text = epLine
@@ -4756,15 +5185,21 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         }
         val facts = mutableListOf<String>()
-        if (entry.year > 0) facts.add(entry.year.toString())
+        val displayYear = if (showLevel && entry.showYear > 0) entry.showYear else entry.year
+        if (displayYear > 0) facts.add(displayYear.toString())
         if (entry.certification.isNotEmpty()) facts.add(entry.certification)
-        val rtLabel = formatRuntimeLabel(entry.runtimeMinutes, durationMs)
-        if (rtLabel.isNotEmpty()) facts.add(rtLabel)
+        if (showLevel && episodeCount > 0) {
+            facts.add("$episodeCount episodes")
+        } else {
+            val rtLabel = formatRuntimeLabel(entry.runtimeMinutes, durationMs)
+            if (rtLabel.isNotEmpty()) facts.add(rtLabel)
+        }
         if (entry.genres.isNotEmpty()) facts.add(entry.genres)
 
-        if (entry.voteAverage > 0.0) {
+        val displayRating = if (showLevel && entry.showVoteAverage > 0.0) entry.showVoteAverage else entry.voteAverage
+        if (displayRating > 0.0) {
             factsRow.addView(TextView(this).apply {
-                text = String.format(Locale.US, "★ %.1f / 10", entry.voteAverage)
+                text = String.format(Locale.US, "★ %.1f / 10", displayRating)
                 textSize = 14f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setTextColor(ACCENT_GOLD)
@@ -4779,7 +5214,7 @@ class MainActivity : Activity() {
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        if (hasSubtitles) {
+        if (hasSubtitles && !showLevel) {
             factsRow.addView(TextView(this).apply {
                 text = "SUB"
                 textSize = 10.5f
@@ -4795,9 +5230,10 @@ class MainActivity : Activity() {
         }
         body.addView(factsRow)
 
-        if (entry.overview.isNotEmpty()) {
+        val displayOverview = if (showLevel) entry.showOverview.ifEmpty { entry.overview } else entry.overview
+        if (displayOverview.isNotEmpty()) {
             body.addView(TextView(this).apply {
-                text = entry.overview
+                text = displayOverview
                 textSize = 14.5f
                 setLineSpacing(dp(3).toFloat(), 1f)
                 setTextColor(0xFFE4E4E7.toInt())
@@ -4834,13 +5270,21 @@ class MainActivity : Activity() {
             body.addView(credits)
         }
 
-        val infoFooterParts = mutableListOf(item.name, formatBytes(item.sizeBytes))
-        val fileExt = item.name.substringAfterLast('.', "").uppercase(Locale.US)
-        if (fileExt.isNotEmpty() && fileExt != item.name.uppercase(Locale.US)) {
-            infoFooterParts.add(fileExt)
-        }
-        if (latestStorage.usbAvailable || item.isRemovable) {
-            infoFooterParts.add(item.sourceLabel)
+        val infoFooterParts = if (showLevel && episodeCount > 0) {
+            mutableListOf("$episodeCount episodes").apply {
+                if (totalSizeBytes > 0L) add(formatBytes(totalSizeBytes))
+                if (latestStorage.usbAvailable || item.isRemovable) add(item.sourceLabel)
+            }
+        } else {
+            mutableListOf(item.name, formatBytes(item.sizeBytes)).apply {
+                val fileExt = item.name.substringAfterLast('.', "").uppercase(Locale.US)
+                if (fileExt.isNotEmpty() && fileExt != item.name.uppercase(Locale.US)) {
+                    add(fileExt)
+                }
+                if (latestStorage.usbAvailable || item.isRemovable) {
+                    add(item.sourceLabel)
+                }
+            }
         }
         val infoFooterView = TextView(this).apply {
             text = infoFooterParts.joinToString("   ·   ")
@@ -4851,13 +5295,15 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, 0)
         }
         body.addView(infoFooterView)
-        // Pure header probe (no decoder allocated) so users can see exact codecs & TV decoder availability.
-        ioExecutor.execute {
-            val codecSummary = probeStreamCodecsSummary(item)
-            if (codecSummary.isNotEmpty() && !isFinishing && !isDestroyed) {
-                mainHandler.post {
-                    if (dialog.isShowing && !isFinishing && !isDestroyed) {
-                        infoFooterView.text = (infoFooterParts + codecSummary).joinToString("   ·   ")
+        if (!showLevel) {
+            // Pure header probe (no decoder allocated) so users can see exact codecs & TV decoder availability.
+            ioExecutor.execute {
+                val codecSummary = probeStreamCodecsSummary(item)
+                if (codecSummary.isNotEmpty() && !isFinishing && !isDestroyed) {
+                    mainHandler.post {
+                        if (dialog.isShowing && !isFinishing && !isDestroyed) {
+                            infoFooterView.text = (infoFooterParts + codecSummary).joinToString("   ·   ")
+                        }
                     }
                 }
             }
@@ -6189,21 +6635,23 @@ class MainActivity : Activity() {
         return Color.rgb(r, g, b)
     }
 
-    private fun updateBackdropParallax(localIndex: Int, count: Int) {
+    private fun updateBackdropParallax(localIndex: Int, count: Int, rapid: Boolean = false) {
         val normalized = if (count <= 1) 0.5f else (localIndex.toFloat() / (count - 1).toFloat()).coerceIn(0f, 1f)
         val targetX = (0.5f - normalized) * dp(BACKDROP_PARALLAX_DP)
+        if (kotlin.math.abs(targetX - backdropParallaxX) < 0.5f) return
         backdropParallaxX = targetX
+        val animMs = if (rapid) 200L else 420L
         if (::ambientBackdropBack.isInitialized && ambientBackdropBack.drawable != null) {
             ambientBackdropBack.animate()
                 .translationX(targetX)
-                .setDuration(480L)
+                .setDuration(animMs)
                 .setInterpolator(focusInterpolator)
                 .start()
         }
         if (::ambientBackdropFront.isInitialized && ambientBackdropFront.drawable != null) {
             ambientBackdropFront.animate()
                 .translationX(targetX)
-                .setDuration(480L)
+                .setDuration(animMs)
                 .setInterpolator(focusInterpolator)
                 .start()
         }
@@ -6231,9 +6679,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun scheduleBackdropFor(item: VideoItem?, durationMs: Long, force: Boolean = false) {
+    private fun scheduleBackdropFor(
+        item: VideoItem?,
+        durationMs: Long,
+        force: Boolean = false,
+        preResolvedEntry: TmdbMetadataStore.TmdbEntry? = null
+    ) {
         if (!::ambientBackdropBack.isInitialized || !::ambientBackdropFront.isInitialized) return
-        val entry = if (item != null) lookupTmdbEntry(item, durationMs) else null
+        val entry = preResolvedEntry ?: if (item != null) lookupTmdbEntry(item, durationMs) else null
         val backdropFile = if (entry != null && entry.matched && entry.isBackdrop && entry.artworkFile.isNotEmpty()) {
             entry.artworkFile
         } else {

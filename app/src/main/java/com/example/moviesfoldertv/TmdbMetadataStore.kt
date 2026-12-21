@@ -53,7 +53,12 @@ class TmdbMetadataStore(context: Context) {
         val posterFile: String = "",
         val logoFile: String = "",
         val logoChecked: Boolean = false,
-        val matcherVersion: Int = MATCHER_VERSION
+        val matcherVersion: Int = MATCHER_VERSION,
+        val showOverview: String = "",
+        val showYear: Int = 0,
+        val showVoteAverage: Double = 0.0,
+        val showVoteCount: Int = 0,
+        val showChecked: Boolean = false
     )
 
     data class TvEpisodeQuery(
@@ -101,6 +106,7 @@ class TmdbMetadataStore(context: Context) {
     private val cache = HashMap<String, TmdbEntry>()
     private val filePrefixIndex = HashMap<String, MutableList<String>>()
     private val seasonEpisodesCache = ConcurrentHashMap<String, JSONArray>()
+    private val showDetailsCache = ConcurrentHashMap<Int, JSONObject>()
     private val saveExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val saveLock = Any()
     private val diskWriteLock = Any()
@@ -406,20 +412,26 @@ class TmdbMetadataStore(context: Context) {
                         current = current.copy(displayTitle = current.showName)
                         putAndSave(key, current)
                     }
+                    // Lightweight show-level backfill for cached TV entries so show heroes always show series info.
+                    if (current.mediaType == "tv" && current.tmdbId > 0 && !current.showChecked) {
+                        current = backfillShowInfo(key, current)
+                    }
                     // Lightweight logo backfill for existing cached items (fetched once; misses stored).
                     if ((!current.logoChecked || (current.logoFile.isNotEmpty() && !logoExists)) && current.tmdbId > 0) {
-                        return backfillLogo(key, current)
+                        current = backfillLogo(key, current)
                     }
                     return current
                 }
                 // Lightweight poster backfill for v3.0/v3.1 cached items (no re-search, keeps backdrop).
                 if (artExists && !posterExists && existing.tmdbId > 0) {
-                    val backfilled = backfillPoster(key, existing) ?: existing
-                    return if (!backfilled.logoChecked && backfilled.tmdbId > 0) {
-                        backfillLogo(key, backfilled)
-                    } else {
-                        backfilled
+                    var backfilled = backfillPoster(key, existing) ?: existing
+                    if (backfilled.mediaType == "tv" && backfilled.tmdbId > 0 && !backfilled.showChecked) {
+                        backfilled = backfillShowInfo(key, backfilled)
                     }
+                    if (!backfilled.logoChecked && backfilled.tmdbId > 0) {
+                        backfilled = backfillLogo(key, backfilled)
+                    }
+                    return backfilled
                 }
             } else {
                 // Retry automatically on matcher upgrades (e.g. apostrophe & multi-episode fixes in v3.9)
@@ -930,6 +942,13 @@ class TmdbMetadataStore(context: Context) {
             val posterFile = downloadPosterFile("tv_${showOnlyCand.id}_ps342.jpg", showPoster)
             val (logoFile, logoChecked) = resolveAndDownloadLogo(showOnlyCand.id, isTv = true)
             val showYear = showDetails?.optString("first_air_date", "")?.take(4)?.toIntOrNull() ?: showOnlyCand.year
+            val showOverview = showDetails?.optString("overview", "")?.takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+            val showVoteAvg = showDetails?.optDouble("vote_average", 0.0)?.takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+            val showVoteCnt = showDetails?.optInt("vote_count", showOnlyCand.voteCount) ?: showOnlyCand.voteCount
+            val showGenres = extractGenres(showDetails)
+            val showTagline = showDetails?.optString("tagline", "")?.takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+            val showCreator = extractCreators(showDetails)
+            val showCast = extractCast(showDetails)
             val entry = TmdbEntry(
                 matched = true,
                 tmdbId = showOnlyCand.id,
@@ -939,14 +958,14 @@ class TmdbMetadataStore(context: Context) {
                 artworkFile = backdropFile.ifEmpty { posterFile },
                 isBackdrop = if (backdropFile.isNotEmpty()) isBackdrop else false,
                 checkedAtMs = now,
-                voteAverage = showDetails?.optDouble("vote_average", 0.0)?.takeIf { !it.isNaN() && it > 0.0 } ?: 0.0,
-                voteCount = showDetails?.optInt("vote_count", showOnlyCand.voteCount) ?: showOnlyCand.voteCount,
+                voteAverage = showVoteAvg,
+                voteCount = showVoteCnt,
                 certification = extractTvCertification(showDetails?.optJSONObject("content_ratings")),
-                genres = "",
-                tagline = "",
-                overview = showDetails?.optString("overview", "")?.takeIf { it.isNotBlank() && it != "null" }?.trim() ?: "",
-                director = "",
-                cast = "",
+                genres = showGenres,
+                tagline = showTagline,
+                overview = showOverview,
+                director = showCreator,
+                cast = showCast,
                 mediaType = "tv",
                 showName = showName,
                 seasonNumber = tvQuery.season,
@@ -955,7 +974,12 @@ class TmdbMetadataStore(context: Context) {
                 episodeTitle = tvQuery.episodeTitleHint,
                 posterFile = posterFile,
                 logoFile = logoFile,
-                logoChecked = logoChecked
+                logoChecked = logoChecked,
+                showOverview = showOverview,
+                showYear = showYear,
+                showVoteAverage = showVoteAvg,
+                showVoteCount = showVoteCnt,
+                showChecked = (showDetails != null)
             )
             putAndSave(key, entry)
             return entry
@@ -1065,6 +1089,8 @@ class TmdbMetadataStore(context: Context) {
         val posterFile = downloadPosterFile("tv_${bestCand.id}_ps342.jpg", showPoster)
         val (logoFile, logoChecked) = resolveAndDownloadLogo(bestCand.id, isTv = true)
 
+        val seriesYear = showYear ?: bestCand.year
+        val seriesVoteCnt = showDetails?.optInt("vote_count", bestCand.voteCount) ?: bestCand.voteCount
         val entry = TmdbEntry(
             matched = true,
             tmdbId = bestCand.id,
@@ -1090,7 +1116,12 @@ class TmdbMetadataStore(context: Context) {
             episodeTitle = epTitle,
             posterFile = posterFile,
             logoFile = logoFile,
-            logoChecked = logoChecked
+            logoChecked = logoChecked,
+            showOverview = showOverview,
+            showYear = seriesYear,
+            showVoteAverage = showVoteAvg,
+            showVoteCount = seriesVoteCnt,
+            showChecked = (showDetails != null)
         )
         putAndSave(key, entry)
         return entry
@@ -1111,13 +1142,44 @@ class TmdbMetadataStore(context: Context) {
     }
 
     private fun fetchTvShowDetails(tvId: Int): JSONObject? {
+        showDetailsCache[tvId]?.let { return it }
         val url = "$API_BASE/tv/$tvId?language=en-US&append_to_response=content_ratings,credits"
         val body = httpGetString(url) ?: return null
         return try {
-            JSONObject(body)
+            JSONObject(body).also { showDetailsCache[tvId] = it }
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun extractGenres(details: JSONObject?): String {
+        val arr = details?.optJSONArray("genres") ?: return ""
+        val out = mutableListOf<String>()
+        for (i in 0 until minOf(arr.length(), 3)) {
+            val g = arr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+            if (g.isNotEmpty() && g != "null") out.add(g)
+        }
+        return out.joinToString(", ")
+    }
+
+    private fun extractCreators(details: JSONObject?): String {
+        val arr = details?.optJSONArray("created_by") ?: return ""
+        val out = mutableListOf<String>()
+        for (i in 0 until minOf(arr.length(), 2)) {
+            val name = arr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+            if (name.isNotEmpty() && name != "null") out.add(name)
+        }
+        return out.joinToString(", ")
+    }
+
+    private fun extractCast(details: JSONObject?): String {
+        val arr = details?.optJSONObject("credits")?.optJSONArray("cast") ?: return ""
+        val out = mutableListOf<String>()
+        for (i in 0 until minOf(arr.length(), 4)) {
+            val name = arr.optJSONObject(i)?.optString("name", "")?.trim() ?: ""
+            if (name.isNotEmpty() && name != "null") out.add(name)
+        }
+        return out.joinToString(", ")
     }
 
     private fun fetchEpisodeDetailsWithStatus(tvId: Int, season: Int, episode: Int): Pair<JSONObject?, Int> {
@@ -1247,6 +1309,78 @@ class TmdbMetadataStore(context: Context) {
         )
         putAndSave(key, updated)
         return updated
+    }
+
+    private fun backfillShowInfo(key: String, existing: TmdbEntry): TmdbEntry {
+        if (existing.mediaType != "tv" || existing.tmdbId <= 0 || existing.showChecked) return existing
+        val showDetails = fetchTvShowDetails(existing.tmdbId) ?: return existing
+        val sYear = showDetails.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+        val sOverview = showDetails.optString("overview", "")
+            .takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val sVoteAvg = showDetails.optDouble("vote_average", 0.0)
+            .takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val sVoteCnt = showDetails.optInt("vote_count", 0)
+        val sTagline = showDetails.optString("tagline", "")
+            .takeIf { it.isNotBlank() && it != "null" }?.trim() ?: ""
+        val sGenres = extractGenres(showDetails)
+        val sCreator = extractCreators(showDetails)
+        val sCast = extractCast(showDetails)
+        val sCert = extractTvCertification(showDetails.optJSONObject("content_ratings"))
+        return applyShowInfoToSeries(
+            targetKey = key,
+            tvId = existing.tmdbId,
+            showYear = sYear,
+            showOverview = sOverview,
+            showVoteAvg = sVoteAvg,
+            showVoteCnt = sVoteCnt,
+            tagline = sTagline,
+            genres = sGenres,
+            director = sCreator,
+            cast = sCast,
+            certification = sCert
+        ) ?: existing
+    }
+
+    @Synchronized
+    private fun applyShowInfoToSeries(
+        targetKey: String,
+        tvId: Int,
+        showYear: Int,
+        showOverview: String,
+        showVoteAvg: Double,
+        showVoteCnt: Int,
+        tagline: String,
+        genres: String,
+        director: String,
+        cast: String,
+        certification: String
+    ): TmdbEntry? {
+        var changed = false
+        for (k in cache.keys.toList()) {
+            val e = cache[k] ?: continue
+            if (e.matched && e.mediaType == "tv" && e.tmdbId == tvId) {
+                val updated = e.copy(
+                    showYear = showYear,
+                    showOverview = showOverview,
+                    showVoteAverage = showVoteAvg,
+                    showVoteCount = showVoteCnt,
+                    showChecked = true,
+                    tagline = e.tagline.ifEmpty { tagline },
+                    genres = e.genres.ifEmpty { genres },
+                    director = e.director.ifEmpty { director },
+                    cast = e.cast.ifEmpty { cast },
+                    certification = e.certification.ifEmpty { certification }
+                )
+                if (updated != e) {
+                    cache[k] = updated
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            scheduleSaveDebounced()
+        }
+        return cache[targetKey]
     }
 
     private fun backfillLogo(key: String, existing: TmdbEntry): TmdbEntry {
@@ -1925,6 +2059,11 @@ class TmdbMetadataStore(context: Context) {
                     put("logoFile", v.logoFile)
                     put("logoChecked", v.logoChecked)
                     put("matcherVersion", v.matcherVersion)
+                    put("showOverview", v.showOverview)
+                    put("showYear", v.showYear)
+                    put("showVoteAverage", v.showVoteAverage)
+                    put("showVoteCount", v.showVoteCount)
+                    put("showChecked", v.showChecked)
                 }
             )
         }
@@ -1972,7 +2111,12 @@ class TmdbMetadataStore(context: Context) {
                     posterFile = obj.optString("posterFile", ""),
                     logoFile = obj.optString("logoFile", ""),
                     logoChecked = obj.optBoolean("logoChecked", false),
-                    matcherVersion = obj.optInt("matcherVersion", 1)
+                    matcherVersion = obj.optInt("matcherVersion", 1),
+                    showOverview = obj.optString("showOverview", ""),
+                    showYear = obj.optInt("showYear", 0),
+                    showVoteAverage = obj.optDouble("showVoteAverage", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                    showVoteCount = obj.optInt("showVoteCount", 0),
+                    showChecked = obj.optBoolean("showChecked", false)
                 ).let { entry ->
                     // Upgrade v3.1 "Show Name · S01E02" titles to clean pure show names offline.
                     if (entry.mediaType == "tv" && entry.showName.isNotEmpty() && entry.displayTitle.contains(" · S")) {

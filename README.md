@@ -1,7 +1,30 @@
-# Wiesflix (Movies TV app) v4.7
+# Wiesflix (Movies TV app) v4.10
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
 
+## v4.10 changes (Netflix-style gold wordmark & idle full-screen showcase mode)
+- **Netflix-style `WIESFLIX` wordmark (Option C):** Replaced the plain header text with the crisp, arched `#F9BA17` wordmark with baked soft shadow across `mdpi` / `hdpi` / `xhdpi` / `xxhdpi` / `xxxhdpi` drawables, sitting vertically centered next to the square app icon.
+- **Full-screen idle showcase mode:** After 25 seconds of inactivity on the shelf (with no dialog open), the header, buttons, metadata, overview, poster shelf, and bottom tabs smoothly fade away and the scrim softens to showcase the movie or TV show artwork full screen with a gentle breathing zoom and clean bottom-left title logo.
+- **Instant press-any-key resume:** Pressing any button (volume keys pass through untouched) smoothly restores the interface right where you left off and consumes that single wake keypress so nothing is accidentally clicked or moved.
+
+## Previous v4.9 changes
+## v4.9 changes (Hero transition polish & smooth rapid D-pad scrolling)
+- **Removed bottom-up hero text slide:** Replaced the staggered `9dp` upward bounce and dim `0.2` flash on `heroTitleSlot` / `heroSubtitle` / `heroOverview` with a subtle, unified pure-opacity settle (`0.45 → 1.0`, `140ms`, zero movement) during calm single steps—and instant crisp updates (`alpha = 1.0`) while holding Left/Right so text never flickers or bounces.
+- **Smooth rapid Left/Right shelf scrolling:**
+  - Switched card border & neighbor-dimming updates to **O(1)** (caches border `ConstantState` drawables and updates only the 2 changing cards instead of allocating drawables and animating every card on every keypress).
+  - Skipped redundant bottom-tab `SpannableString`/`Typeface`/`layoutParams` indicator rebuilds when staying in the same category, and canceled stale indicator width animators on rapid tab changes.
+  - Replaced full-shelf `rebuildRowFocusChain()` loops on horizontal keypresses with O(1) `updateActiveFocusAnchors()`.
+  - Disabled competing `HorizontalScrollView` smooth scrolling, canceled stacked scroll posts, and switched to immediate viewport catch-up (`scrollTo`) during fast key holds so focus stays locked to the screen at full remote repeat speed.
+  - Deduplicated `lookupTmdbEntry()` inside `selectItem()`, debounced uncached hero logo disk decodes (`110ms`) during fast scrolling, skipped hover previews during rapid holds, and shortened backdrop parallax glide (`200ms`) while holding arrows.
+
+## Previous v4.8 changes
+## v4.8 changes (Series-level TV show hero & Info card)
+- **TV show hero is now about the series, not the first episode:** Grouped TV show cards now display the show's **premiere year**, **episode count**, **content rating**, **genres**, **series TMDB rating**, and **series overview** instead of episode 1's air date, resolution, rating, or plot summary.
+- **Removed episode subtitle from show hero:** Hides the `"S1 E1 · Pilot"` / `"Last played · ..."` line on the TV show hero so it stays clean and focused on the show itself.
+- **Series-level Info dialog:** Pressing **Info** on a grouped TV show hero (or remote Info/Menu key) now opens a series-level Info card with the show's tagline, premiere year, episode count, rating, overview, credits, and total library size (while pressing Info on an individual episode inside **Episodes** keeps episode-specific details and codec info).
+- **Automatic offline backfill for cached TV shows:** Stores `showOverview`, `showYear`, `showVoteAverage`, `showVoteCount`, and `showChecked` alongside existing episode cache entries, with an in-memory `showDetailsCache` so already-cached TV shows backfill once per series with a single TMDB request.
+
+## Previous v4.7 changes
 ## v4.7 changes (Polish, motion & USB/memory performance upgrades)
 - **Focused card depth & warm gold halo:** Focused poster cards lift slightly further (`1.075×`, `18dp` warm gold shadow on Android 9+) with a crisp `3dp` gold border, while unfocused neighbors gently dim (`0.80` alpha while browsing cards, restoring smoothly when focus leaves the shelf).
 - **Subtle backdrop horizontal parallax:** Keeps a slight overscan (`1.045×`) on full-screen backdrops and nudges them smoothly left/right (`±22dp` total range) as you navigate along a shelf.

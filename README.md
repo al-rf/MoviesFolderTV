@@ -1,12 +1,27 @@
-# Wiesflix (Movies TV app) v4.5
+# Wiesflix (Movies TV app) v4.7
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
 
+## v4.7 changes (Polish, motion & USB/memory performance upgrades)
+- **Focused card depth & warm gold halo:** Focused poster cards lift slightly further (`1.075×`, `18dp` warm gold shadow on Android 9+) with a crisp `3dp` gold border, while unfocused neighbors gently dim (`0.80` alpha while browsing cards, restoring smoothly when focus leaves the shelf).
+- **Subtle backdrop horizontal parallax:** Keeps a slight overscan (`1.045×`) on full-screen backdrops and nudges them smoothly left/right (`±22dp` total range) as you navigate along a shelf.
+- **Animated top bar & sliding bottom tab indicator:** Hidden top-bar controls (subtitle, divider, storage meters, Refresh) slide smoothly down on reveal and back up on hide. The bottom category bar now uses a single sliding `2dp` gold indicator that glides smoothly between **Movies**, **TV Shows**, and **Other**.
+- **Instant Episodes picker for large TV shows:** Lazily loads episode thumbnails and missing durations strictly for rows around the visible viewport/focus window (instead of queueing 100+ jobs at once over USB), and cancels pending work immediately when the dialog closes.
+- **Faster USB scanning & lock-free TMDB caching:** Caches directory listings inside `detectSubtitles()` (cleared on refresh), adds an O(1) `filename:size` prefix index for `TmdbMetadataStore.findCachedForFile()`, and debounces TMDB JSON saves asynchronously outside the cache lock (with an ordered disk-write lock and synchronous flush on `onPause()` / `onDestroy()`).
+- **Low-memory safety (`onTrimMemory` / `onLowMemory`):** Gracefully trims preview, logo, backdrop, and thumbnail caches under Android TV memory pressure so Wiesflix stays alive while watching videos in TCL’s player.
+
+## Previous v4.6 changes
+## v4.6 changes (AVI decoder-handoff fix, strict TCL VideoPlayerActivity priority & Info codec readout)
+- **Prevents `MediaMetadataRetriever` decoder contention on playback:** Pauses all background thumbnail and hover-preview frame extraction the instant **Play** is pressed (and while paused), and waits up to 200ms for any active retriever to finish `release()` cleanly on its worker thread before launching TCL's `VideoPlayerActivity` so scarce TV hardware video decoders are never starved on startup.
+- **Strictly prioritizes `VideoPlayerActivity`:** Updated `openInTclPlayer()` so it never lets a secondary `"video"`/`"player"` activity inside `com.tcl.ui_mediaCenter` preempt `com.tcl.common.mediaplayer.video.UI.VideoPlayerActivity`, and keeps a clean `file://` + `video/*` retry on the exact same `VideoPlayerActivity` before trying `content://` or secondary TCL activities.
+- **On-screen codec & TV decoder readout in Info card:** Probes stream headers via `MediaExtractor` (without opening a decoder) and checks `MediaCodecList` to show exact video/audio codecs (e.g. `MPEG-4 (Xvid/DivX) (no system decoder) / MP3`) subtly in the Info card footer.
+
+## Previous v4.5 changes
 ## v4.5 changes (Netflix-style title logos, rapid-scroll backdrop fix, motion polish & cleaner chrome)
 - **Fixed rapid-scrolling background image bug:** Added a 110ms scroll debounce so intermediate cards never queue wasted decodes, promoted any mid-fade front frame onto the back layer before starting the next crossfade (eliminating the snap-back flash), smoothly faded the ambient glow instead of snapping visibility, and scaled the `RGB_565` backdrop cache adaptively (6–14 MB).
 - **Netflix-style Hero title logos:** Automatically fetches transparent raster title logos from TMDB (`/movie/{id}/images` and `/tv/{id}/images`) for both new and already-cached titles (skips SVGs and overly dark logos so readability over dark scrims stays crisp, falling back cleanly to the refined `32sp` white title typography).
 - **Polished animations & unified dialog design:** Upgraded motion curves to a smooth ease-out `PathInterpolator(0.22, 1, 0.36, 1)`, added subtle Ken Burns settle on backdrop changes, staggered hero content swaps, smooth bottom category shelf transitions, subtle scale/fade entrances across Info / Episodes / Delete dialogs, and unified dialog surfaces (`#121216`, `16dp` corners, `#2B2B36` hairline border).
-- **Auto-hide `"Internal & USB · N files"` subtitle:** The library count subtitle under **Wiesflix** now fades out alongside the storage meters and **Refresh** button while browsing, and fades right back in when navigating up to the header (always visible when empty or awaiting permission).
+- **Refined `Wiesflix` wordmark & relocated subtitle:** Moved `"Internal & USB · N files"` out from underneath **Wiesflix** and into the hidden top bar beside the storage meters (with a hairline divider), fading in and out together with the storage bars and **Refresh** button. **Wiesflix** now sits vertically centered next to the square icon as a bold, tightly tracked wordmark (`25sp`).
 - **Cleaner bottom `TV Shows` count:** Removed the episode count next to `TV Shows` so it displays only the distinct show count, matching `Movies` and `Other`.
 - **Small cleanup:** Updated Android app launcher label from `"Movies"` to `"Wiesflix"` and removed the dead unused `formatDuration()` helper. (Preserves the complete v4.4 `.avi` TCL player fix.)
 

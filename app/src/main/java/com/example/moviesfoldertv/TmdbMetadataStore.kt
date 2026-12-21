@@ -13,6 +13,10 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
@@ -95,7 +99,15 @@ class TmdbMetadataStore(context: Context) {
     private val cacheFile = File(context.filesDir, "tmdb_cache_v3.json")
     private val artDir = File(context.filesDir, "tmdb_art").apply { mkdirs() }
     private val cache = HashMap<String, TmdbEntry>()
+    private val filePrefixIndex = HashMap<String, MutableList<String>>()
     private val seasonEpisodesCache = ConcurrentHashMap<String, JSONArray>()
+    private val saveExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val saveLock = Any()
+    private val diskWriteLock = Any()
+    @Volatile
+    private var pendingSaveFuture: ScheduledFuture<*>? = null
+    @Volatile
+    private var dirty = false
 
     companion object {
         private const val API_BASE = "https://api.themoviedb.org/3"
@@ -294,26 +306,51 @@ class TmdbMetadataStore(context: Context) {
         return decodeSampledFile(file, targetW, targetH, config)
     }
 
+    private fun prefixOfKey(key: String): String {
+        val lastColon = key.lastIndexOf(':')
+        return if (lastColon >= 0) key.substring(0, lastColon + 1) else key
+    }
+
+    private fun indexKey(key: String) {
+        val prefix = prefixOfKey(key)
+        val bucket = filePrefixIndex.getOrPut(prefix) { mutableListOf() }
+        if (!bucket.contains(key)) bucket.add(key)
+    }
+
+    private fun unindexKey(key: String) {
+        val prefix = prefixOfKey(key)
+        val bucket = filePrefixIndex[prefix] ?: return
+        bucket.remove(key)
+        if (bucket.isEmpty()) filePrefixIndex.remove(prefix)
+    }
+
     @Synchronized
     fun findCachedForFile(filename: String, sizeBytes: Long): TmdbEntry? {
         val prefix = "${filename.lowercase(Locale.US)}:$sizeBytes:"
-        return cache.entries.firstOrNull { it.key.startsWith(prefix) && it.value.matched }?.value
-            ?: cache.entries.firstOrNull { it.key.startsWith(prefix) }?.value
+        val keys = filePrefixIndex[prefix] ?: return null
+        var fallback: TmdbEntry? = null
+        for (k in keys) {
+            val entry = cache[k] ?: continue
+            if (entry.matched) return entry
+            if (fallback == null) fallback = entry
+        }
+        return fallback
     }
 
     @Synchronized
     fun removeEntry(key: String) {
         val removed = cache.remove(key) ?: return
+        unindexKey(key)
         deleteArtworkIfUnused(removed.artworkFile)
         deleteArtworkIfUnused(removed.posterFile)
         deleteArtworkIfUnused(removed.logoFile)
-        saveToDisk()
+        scheduleSaveDebounced()
     }
 
     @Synchronized
     fun removeEntriesForFile(filename: String, sizeBytes: Long) {
         val prefix = "${filename.lowercase(Locale.US)}:$sizeBytes:"
-        val keys = cache.keys.filter { it.startsWith(prefix) }
+        val keys = filePrefixIndex.remove(prefix)?.toList().orEmpty()
         if (keys.isEmpty()) return
         val orphanFiles = mutableSetOf<String>()
         for (k in keys) {
@@ -325,7 +362,7 @@ class TmdbMetadataStore(context: Context) {
         for (art in orphanFiles) {
             deleteArtworkIfUnused(art)
         }
-        saveToDisk()
+        scheduleSaveDebounced()
     }
 
     private fun deleteArtworkIfUnused(filename: String) {
@@ -1820,7 +1857,85 @@ class TmdbMetadataStore(context: Context) {
     @Synchronized
     private fun putAndSave(key: String, entry: TmdbEntry) {
         cache[key] = entry
-        saveToDisk()
+        indexKey(key)
+        scheduleSaveDebounced()
+    }
+
+    private fun scheduleSaveDebounced() {
+        dirty = true
+        synchronized(saveLock) {
+            pendingSaveFuture?.cancel(false)
+            if (saveExecutor.isShutdown) return
+            pendingSaveFuture = try {
+                saveExecutor.schedule({ writeSnapshotIfDirty() }, 350L, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun flushPendingSave() {
+        synchronized(saveLock) {
+            pendingSaveFuture?.cancel(false)
+            pendingSaveFuture = null
+        }
+        if (dirty) {
+            writeSnapshotIfDirty()
+        }
+    }
+
+    fun shutdown() {
+        flushPendingSave()
+        try {
+            saveExecutor.shutdown()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    private fun snapshotCacheJson(): String {
+        val root = JSONObject()
+        for ((k, v) in cache) {
+            root.put(
+                k,
+                JSONObject().apply {
+                    put("matched", v.matched)
+                    put("tmdbId", v.tmdbId)
+                    put("displayTitle", v.displayTitle)
+                    put("year", v.year)
+                    put("runtimeMinutes", v.runtimeMinutes)
+                    put("artworkFile", v.artworkFile)
+                    put("isBackdrop", v.isBackdrop)
+                    put("checkedAtMs", v.checkedAtMs)
+                    put("voteAverage", v.voteAverage)
+                    put("voteCount", v.voteCount)
+                    put("certification", v.certification)
+                    put("genres", v.genres)
+                    put("tagline", v.tagline)
+                    put("overview", v.overview)
+                    put("director", v.director)
+                    put("cast", v.cast)
+                    put("mediaType", v.mediaType)
+                    put("showName", v.showName)
+                    put("seasonNumber", v.seasonNumber)
+                    put("episodeNumber", v.episodeNumber)
+                    put("endEpisode", v.endEpisode)
+                    put("episodeTitle", v.episodeTitle)
+                    put("posterFile", v.posterFile)
+                    put("logoFile", v.logoFile)
+                    put("logoChecked", v.logoChecked)
+                    put("matcherVersion", v.matcherVersion)
+                }
+            )
+        }
+        return root.toString()
+    }
+
+    private fun writeSnapshotIfDirty() {
+        if (!dirty) return
+        dirty = false
+        val payload = snapshotCacheJson()
+        savePayloadToDisk(payload)
     }
 
     private fun loadFromDisk() {
@@ -1831,7 +1946,7 @@ class TmdbMetadataStore(context: Context) {
             while (keys.hasNext()) {
                 val k = keys.next()
                 val obj = root.optJSONObject(k) ?: continue
-                cache[k] = TmdbEntry(
+                val loadedEntry = TmdbEntry(
                     matched = obj.optBoolean("matched", false),
                     tmdbId = obj.optInt("tmdbId", 0),
                     displayTitle = obj.optString("displayTitle", ""),
@@ -1866,50 +1981,19 @@ class TmdbMetadataStore(context: Context) {
                         entry
                     }
                 }
+                cache[k] = loadedEntry
+                indexKey(k)
             }
         } catch (_: Exception) {
             cache.clear()
+            filePrefixIndex.clear()
         }
     }
 
-    private fun saveToDisk() {
+    private fun savePayloadToDisk(payload: String) {
+        synchronized(diskWriteLock) {
         try {
-            val root = JSONObject()
-            for ((k, v) in cache) {
-                root.put(
-                    k,
-                    JSONObject().apply {
-                        put("matched", v.matched)
-                        put("tmdbId", v.tmdbId)
-                        put("displayTitle", v.displayTitle)
-                        put("year", v.year)
-                        put("runtimeMinutes", v.runtimeMinutes)
-                        put("artworkFile", v.artworkFile)
-                        put("isBackdrop", v.isBackdrop)
-                        put("checkedAtMs", v.checkedAtMs)
-                        put("voteAverage", v.voteAverage)
-                        put("voteCount", v.voteCount)
-                        put("certification", v.certification)
-                        put("genres", v.genres)
-                        put("tagline", v.tagline)
-                        put("overview", v.overview)
-                        put("director", v.director)
-                        put("cast", v.cast)
-                        put("mediaType", v.mediaType)
-                        put("showName", v.showName)
-                        put("seasonNumber", v.seasonNumber)
-                        put("episodeNumber", v.episodeNumber)
-                        put("endEpisode", v.endEpisode)
-                        put("episodeTitle", v.episodeTitle)
-                        put("posterFile", v.posterFile)
-                        put("logoFile", v.logoFile)
-                        put("logoChecked", v.logoChecked)
-                        put("matcherVersion", v.matcherVersion)
-                    }
-                )
-            }
             val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            val payload = root.toString()
             tmp.writeText(payload, Charsets.UTF_8)
             if (!tmp.renameTo(cacheFile)) {
                 val bak = File(cacheFile.parentFile, "${cacheFile.name}.bak")
@@ -1935,6 +2019,7 @@ class TmdbMetadataStore(context: Context) {
                 }
             }
         } catch (_: Exception) {
+        }
         }
     }
 }

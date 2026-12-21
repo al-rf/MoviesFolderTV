@@ -1,6 +1,15 @@
-# Wiesflix (Movies TV app) v4.13
+# Wiesflix (Movies TV app) v4.14
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.14 changes (Centered gold focus glow & true physical endless carousel)
+- **Fixed off-center yellow focus glow:** On Android 9+, elevating `frontWrap` with `outlineSpotShadowColor` used RenderThread's fixed center overhead spotlight, shifting the yellow glow sideways on left and right cards. Focused cards now keep `frontWrap`/`borderView` at `elevation = 0f` (keeping `card.elevation` purely for Z-ordering over neighbors) and render a dedicated hardware-accelerated `CardGlowDrawable` behind the card—10 concentric rounded-rect layers with smooth radial falloff, 100% dead-center on every card regardless of screen position (API 23–35 safe, cached via `ConstantState`).
+- **True physical endless carousel:** When a shelf is wider than the screen, mirror clone cards (`min(N, 8)` per side) now sit physically beyond subtle vertical gold hairline dividers (`│↻│`) on **both** ends of the shelf—so Movie #1 literally sits to the right of the last movie, and the last movie sits to the left of Movie #1.
+  - Zero duplicate IO/TMDB/retriever work: clones mirror artwork, poster width transitions, titles, and episode badges straight from their real card via `mirrorClones`.
+  - Pixel-exact silent normalization: once focus settles on a clone (or immediately on rapid key holds / near either outer edge), `scrollX` shifts by `real.left - clone.left` *before* swapping focus back to the matching real card under a guard flag—zero visible jump, zero flicker, and `carouselWrapHint` cues you softly when crossing end ↔ start.
+  - Short shelves that fit on screen stay completely linear with zero clones or dividers (re-checked after layout and debounced poster upgrades).
+
+## Previous v4.13 changes
 
 ## v4.13 changes (Unclipped concentric card borders & conditional carousel scrolling)
 - **Fixed card corner artifacts at the root:** Moved `borderView` out of `frontWrap`'s `clipToOutline` hierarchy to an unclipped sibling right above `frontWrap`, and replaced `GradientDrawable.setStroke()` with a custom `CardBorderDrawable` built from concentric `EVEN_ODD` rounded-rect paths sharing the exact same arc center as the card clip.

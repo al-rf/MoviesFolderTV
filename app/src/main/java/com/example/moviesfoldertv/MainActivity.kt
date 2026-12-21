@@ -30,6 +30,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.LayerDrawable
@@ -63,6 +64,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.PathInterpolator
@@ -113,8 +115,13 @@ class MainActivity : Activity() {
         val rowScroll: HorizontalScrollView,
         val rowList: LinearLayout,
         val cardRefs: MutableList<PosterCardRef> = mutableListOf(),
-        var wrapMarker: View? = null,
-        var isCarouselEnabled: Boolean = false
+        val leftClones: MutableList<PosterCardRef> = mutableListOf(),
+        val rightClones: MutableList<PosterCardRef> = mutableListOf(),
+        val allPhysicalCards: MutableList<PosterCardRef> = mutableListOf(),
+        var leftWrapDivider: View? = null,
+        var rightWrapDivider: View? = null,
+        var isCarouselEnabled: Boolean = false,
+        var carouselBuiltForCount: Int = 0
     )
 
     private data class StorageSource(
@@ -161,11 +168,17 @@ class MainActivity : Activity() {
         val thumb: ImageView,
         val previewThumb: ImageView,
         val borderView: View,
+        val glowView: View,
         val badgeLabel: TextView,
         val fallbackFooter: LinearLayout,
         val fallbackTitle: TextView,
         var borderState: Int = -1,
         var shelfIndex: Int = -1,
+        var logicalGlobalIndex: Int = -1,
+        val isClone: Boolean = false,
+        val isRightClone: Boolean = false,
+        var mirrorTarget: PosterCardRef? = null,
+        val mirrorClones: MutableList<PosterCardRef> = mutableListOf(),
         var alphaTarget: Float = 1f,
         var alphaAnimator: ObjectAnimator? = null,
         var scaleTarget: Float = 1f
@@ -381,6 +394,12 @@ class MainActivity : Activity() {
     private var ensureVisibleRunnable: Runnable? = null
     private var focusLostCheckRunnable: Runnable? = null
     private var wrapHintHideRunnable: Runnable? = null
+    private var carouselNormalizeRunnable: Runnable? = null
+    private var carouselNormalizeTarget: PosterCardRef? = null
+    private var isNormalizingCarouselFocus: Boolean = false
+    private var lastFocusedPhysicalRef: PosterCardRef? = null
+    private val carouselRefreshRunnables = mutableMapOf<ShelfCategory, Runnable>()
+    private var cardGlowConstantState: Drawable.ConstantState? = null
     private var categoryIndicatorAnimator: ValueAnimator? = null
     private var idleShowcaseRunnable: Runnable? = null
     private var idleKenBurnsAnimator: ValueAnimator? = null
@@ -447,8 +466,11 @@ class MainActivity : Activity() {
         private const val BACKDROP_PARALLAX_DP = 22
         private const val CARD_CORNER_RADIUS_DP = 10
         private const val CARD_BORDER_OUTSET_DP = 1
+        private const val CARD_GLOW_OUTSET_DP = 10
         private const val CARD_FOCUS_SCALE = 1.075f
         private const val CARD_FOCUS_ELEVATION_DP = 18
+        private const val WRAP_DIVIDER_WIDTH_DP = 28
+        private const val MAX_CAROUSEL_CLONES_PER_SIDE = 8
         private const val IDLE_SHOWCASE_DELAY_MS = 25_000L
         private const val TAG_TMDB_ART = "tmdb_art"
         private val SORT_LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""", RegexOption.IGNORE_CASE)
@@ -619,6 +641,12 @@ class MainActivity : Activity() {
         focusLostCheckRunnable = null
         wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
         wrapHintHideRunnable = null
+        carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        carouselNormalizeRunnable = null
+        carouselNormalizeTarget = null
+        carouselRefreshRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        carouselRefreshRunnables.clear()
+        lastFocusedPhysicalRef = null
         if (::carouselWrapHint.isInitialized) {
             carouselWrapHint.animate().cancel()
             carouselWrapHint.alpha = 0f
@@ -672,6 +700,12 @@ class MainActivity : Activity() {
         focusLostCheckRunnable = null
         wrapHintHideRunnable?.let { mainHandler.removeCallbacks(it) }
         wrapHintHideRunnable = null
+        carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        carouselNormalizeRunnable = null
+        carouselNormalizeTarget = null
+        carouselRefreshRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        carouselRefreshRunnables.clear()
+        lastFocusedPhysicalRef = null
         if (::carouselWrapHint.isInitialized) {
             carouselWrapHint.animate().cancel()
             carouselWrapHint.alpha = 0f
@@ -1721,6 +1755,18 @@ class MainActivity : Activity() {
         return created
     }
 
+    private fun glowDrawableForCard(): Drawable {
+        val cached = cardGlowConstantState
+        if (cached != null) return cached.newDrawable(resources)
+        val created = CardGlowDrawable(
+            cardRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat(),
+            glowOutsetPx = dp(CARD_GLOW_OUTSET_DP).toFloat(),
+            glowColor = ACCENT_GOLD
+        )
+        cardGlowConstantState = created.constantState
+        return created
+    }
+
     private fun applyCardBorderAndAlpha(
         r: PosterCardRef,
         isFocused: Boolean,
@@ -1785,8 +1831,12 @@ class MainActivity : Activity() {
     ) {
         if (renderedRows.isEmpty()) return
         val activeShelf = renderedShelves.firstOrNull { it.category == activeCategory }
-        val activeCards = activeShelf?.cardRefs ?: renderedRows
-        val anyCardFocused = if (knownFocusedRef != null) true else activeCards.any { it.cardView.hasFocus() }
+        val physicalCards = if (activeShelf != null && activeShelf.allPhysicalCards.isNotEmpty()) {
+            activeShelf.allPhysicalCards
+        } else {
+            activeShelf?.cardRefs ?: renderedRows
+        }
+        val anyCardFocused = if (knownFocusedRef != null) true else physicalCards.any { it.cardView.hasFocus() }
         val prevIdx = lastBorderSelectedIdx
         val canPatchOnlyTwo = !forceFull &&
             !borderStateDirty &&
@@ -1803,14 +1853,18 @@ class MainActivity : Activity() {
             applyCardBorderAndAlpha(prevRef, prevFocused, false, anyCardFocused, rapid)
             if (selectedIndex in renderedRows.indices) {
                 val curRef = renderedRows[selectedIndex]
-                val curFocused = curRef === knownFocusedRef || curRef.cardView.hasFocus()
+                val curFocused = curRef === knownFocusedRef || (knownFocusedRef == null && curRef.cardView.hasFocus())
                 applyCardBorderAndAlpha(curRef, curFocused, true, anyCardFocused, rapid)
+            }
+            if (knownFocusedRef != null && knownFocusedRef.isClone) {
+                applyCardBorderAndAlpha(knownFocusedRef, true, true, anyCardFocused, rapid)
             }
         } else {
             val curSelectedRef = renderedRows.getOrNull(selectedIndex)
-            for (r in activeCards) {
-                val isFocused = r === knownFocusedRef || r.cardView.hasFocus()
-                applyCardBorderAndAlpha(r, isFocused, r === curSelectedRef, anyCardFocused, rapid)
+            for (r in physicalCards) {
+                val isFocused = r === knownFocusedRef || (knownFocusedRef == null && r.cardView.hasFocus())
+                val isSelected = !r.isClone && r === curSelectedRef
+                applyCardBorderAndAlpha(r, isFocused, isSelected, anyCardFocused, rapid)
             }
         }
         borderStateDirty = false
@@ -1848,31 +1902,42 @@ class MainActivity : Activity() {
         val card = ref.cardView
         val desiredScale = if (focused) targetScale else 1f
         val targetElev = if (focused) dp(focusedElevationDp).toFloat() else 0f
+        // Keep elevation on the outline-less parent card solely for Z-ordering over neighbors;
+        // frontWrap/borderView stay at 0f so Android's fixed center overhead spotlight never shifts
+        // the yellow glow sideways on left/right cards.
         if (card.elevation != targetElev) {
             card.elevation = targetElev
         }
-        // frontWrap carries the rounded ViewOutlineProvider, so elevating it too renders the rounded gold halo.
-        if (ref.frontWrap.elevation != targetElev) {
-            ref.frontWrap.elevation = targetElev
+        if (ref.frontWrap.elevation != 0f) {
+            ref.frontWrap.elevation = 0f
         }
-        // Keep the unclipped sibling borderView lifted cleanly above frontWrap without casting a second shadow.
-        if (ref.borderView.elevation != targetElev) {
-            ref.borderView.elevation = targetElev
+        if (ref.borderView.elevation != 0f) {
+            ref.borderView.elevation = 0f
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val spotColor = if (focused && focusedElevationDp >= 10) 0xCCF9BA17.toInt() else 0xFF000000.toInt()
-            val ambientColor = if (focused && focusedElevationDp >= 10) 0x66F9BA17.toInt() else 0xFF000000.toInt()
-            if (card.outlineSpotShadowColor != spotColor) card.outlineSpotShadowColor = spotColor
-            if (card.outlineAmbientShadowColor != ambientColor) card.outlineAmbientShadowColor = ambientColor
-            if (ref.frontWrap.outlineSpotShadowColor != spotColor) ref.frontWrap.outlineSpotShadowColor = spotColor
-            if (ref.frontWrap.outlineAmbientShadowColor != ambientColor) ref.frontWrap.outlineAmbientShadowColor = ambientColor
+            val neutral = 0xFF000000.toInt()
+            if (card.outlineSpotShadowColor != neutral) card.outlineSpotShadowColor = neutral
+            if (card.outlineAmbientShadowColor != neutral) card.outlineAmbientShadowColor = neutral
+            if (ref.frontWrap.outlineSpotShadowColor != neutral) ref.frontWrap.outlineSpotShadowColor = neutral
+            if (ref.frontWrap.outlineAmbientShadowColor != neutral) ref.frontWrap.outlineAmbientShadowColor = neutral
         }
+        val desiredGlowAlpha = if (focused) 1f else 0f
         if (rapid) {
+            ref.glowView.animate().cancel()
+            if (ref.glowView.alpha != desiredGlowAlpha) ref.glowView.alpha = desiredGlowAlpha
             card.animate().cancel()
             ref.scaleTarget = desiredScale
             if (card.scaleX != desiredScale) card.scaleX = desiredScale
             if (card.scaleY != desiredScale) card.scaleY = desiredScale
             return
+        }
+        if (kotlin.math.abs(ref.glowView.alpha - desiredGlowAlpha) > 0.01f) {
+            ref.glowView.animate().cancel()
+            ref.glowView.animate()
+                .alpha(desiredGlowAlpha)
+                .setDuration(if (focused) 185L else 150L)
+                .setInterpolator(focusInterpolator)
+                .start()
         }
         if (ref.scaleTarget == desiredScale &&
             kotlin.math.abs(card.scaleX - desiredScale) < 0.002f &&
@@ -2028,11 +2093,38 @@ class MainActivity : Activity() {
         categoryTabsRow.removeAllViews()
         categoryTabs.clear()
         categoryTabLabels.clear()
+        carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        carouselNormalizeRunnable = null
+        carouselNormalizeTarget = null
+        carouselRefreshRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        carouselRefreshRunnables.clear()
+        lastFocusedPhysicalRef = null
+        for (s in renderedShelves) {
+            for (c in s.leftClones) {
+                c.alphaAnimator?.cancel()
+                c.alphaAnimator = null
+                c.cardView.animate().cancel()
+                c.glowView.animate().cancel()
+            }
+            for (c in s.rightClones) {
+                c.alphaAnimator?.cancel()
+                c.alphaAnimator = null
+                c.cardView.animate().cancel()
+                c.glowView.animate().cancel()
+            }
+            s.leftClones.clear()
+            s.rightClones.clear()
+            s.allPhysicalCards.clear()
+            s.leftWrapDivider = null
+            s.rightWrapDivider = null
+        }
         renderedShelves.clear()
         for (r in renderedRows) {
             r.alphaAnimator?.cancel()
             r.alphaAnimator = null
             r.cardView.animate().cancel()
+            r.glowView.animate().cancel()
+            r.mirrorClones.clear()
         }
         renderedRows.clear()
         borderStateDirty = true
@@ -3286,11 +3378,38 @@ class MainActivity : Activity() {
         categoryTabsRow.removeAllViews()
         categoryTabs.clear()
         categoryTabLabels.clear()
+        carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        carouselNormalizeRunnable = null
+        carouselNormalizeTarget = null
+        carouselRefreshRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        carouselRefreshRunnables.clear()
+        lastFocusedPhysicalRef = null
+        for (s in renderedShelves) {
+            for (c in s.leftClones) {
+                c.alphaAnimator?.cancel()
+                c.alphaAnimator = null
+                c.cardView.animate().cancel()
+                c.glowView.animate().cancel()
+            }
+            for (c in s.rightClones) {
+                c.alphaAnimator?.cancel()
+                c.alphaAnimator = null
+                c.cardView.animate().cancel()
+                c.glowView.animate().cancel()
+            }
+            s.leftClones.clear()
+            s.rightClones.clear()
+            s.allPhysicalCards.clear()
+            s.leftWrapDivider = null
+            s.rightWrapDivider = null
+        }
         renderedShelves.clear()
         for (r in renderedRows) {
             r.alphaAnimator?.cancel()
             r.alphaAnimator = null
             r.cardView.animate().cancel()
+            r.glowView.animate().cancel()
+            r.mirrorClones.clear()
         }
         renderedRows.clear()
         borderStateDirty = true
@@ -3419,9 +3538,11 @@ class MainActivity : Activity() {
             entriesInShelf.forEachIndexed { localIdx, displayEntry ->
                 val ref = createPosterCard(displayEntry, globalIndex, generation, retryTmdb)
                 ref.shelfIndex = localIdx
+                ref.logicalGlobalIndex = globalIndex
                 globalIndex++
                 renderedRows.add(ref)
                 shelfRef.cardRefs.add(ref)
+                shelfRef.allPhysicalCards.add(ref)
                 val lp = LinearLayout.LayoutParams(
                     ref.cardView.layoutParams.width,
                     dp(180)
@@ -3430,47 +3551,6 @@ class MainActivity : Activity() {
                 }
                 rowList.addView(ref.cardView, lp)
             }
-
-            val wrapMarker = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                visibility = View.GONE
-                isFocusable = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                addView(
-                    View(this@MainActivity).apply {
-                        background = GradientDrawable(
-                            GradientDrawable.Orientation.TOP_BOTTOM,
-                            intArrayOf(0x00F9BA17, 0x66F9BA17, 0x00F9BA17)
-                        )
-                    },
-                    LinearLayout.LayoutParams(dp(1), dp(74)).apply {
-                        rightMargin = dp(10)
-                    }
-                )
-                addView(
-                    LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        gravity = Gravity.CENTER
-                        addView(TextView(this@MainActivity).apply {
-                            text = "↻"
-                            textSize = 15f
-                            setTextColor(0xBBFFE699.toInt())
-                            gravity = Gravity.CENTER
-                        })
-                        addView(TextView(this@MainActivity).apply {
-                            text = "Start"
-                            textSize = 9.5f
-                            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                            setTextColor(0x88A1A1AA.toInt())
-                            gravity = Gravity.CENTER
-                        })
-                    },
-                    LinearLayout.LayoutParams(-2, -2)
-                )
-            }
-            shelfRef.wrapMarker = wrapMarker
-            rowList.addView(wrapMarker, LinearLayout.LayoutParams(dp(50), dp(180)))
 
             renderedShelves.add(shelfRef)
             shelfHost.addView(shelfBlock, FrameLayout.LayoutParams(-1, -1))
@@ -4240,59 +4320,396 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun createWrapDivider(): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(
+                View(this@MainActivity).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(0x00F9BA17, 0x66F9BA17, 0x00F9BA17)
+                    )
+                },
+                LinearLayout.LayoutParams(dp(1), dp(28))
+            )
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "↻"
+                    textSize = 11.5f
+                    setTextColor(0xAAFFE699.toInt())
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(3), 0, dp(3))
+                },
+                LinearLayout.LayoutParams(-2, -2)
+            )
+            addView(
+                View(this@MainActivity).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(0x00F9BA17, 0x66F9BA17, 0x00F9BA17)
+                    )
+                },
+                LinearLayout.LayoutParams(dp(1), dp(28))
+            )
+        }
+    }
+
+    private fun scheduleRefreshShelfCarousel(shelf: ShelfRef, delayMs: Long = 80L) {
+        carouselRefreshRunnables.remove(shelf.category)?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            carouselRefreshRunnables.remove(shelf.category)
+            if (!isFinishing && !isDestroyed && shelf.rowList.parent != null) {
+                refreshShelfCarouselState(shelf)
+            }
+        }
+        carouselRefreshRunnables[shelf.category] = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun isShelfCarouselEligible(shelf: ShelfRef): Boolean {
+        val cards = shelf.cardRefs
+        if (cards.size < 2) return false
+        val viewportW = shelf.rowScroll.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        var cardsOnlyW = shelf.rowList.paddingLeft + shelf.rowList.paddingRight + (cards.size - 1) * dp(14)
+        for (r in cards) {
+            val cw = r.cardView.width.takeIf { it > 0 } ?: (r.cardView.layoutParams?.width ?: dp(120))
+            cardsOnlyW += cw
+        }
+        return cardsOnlyW > viewportW + dp(12)
+    }
+
     private fun refreshShelfCarouselState(shelf: ShelfRef) {
         val cards = shelf.cardRefs
-        val marker = shelf.wrapMarker
-        val enabled = if (cards.size < 2) {
-            false
+        if (cards.isEmpty() || shelf.rowList.parent == null) return
+        val enabled = isShelfCarouselEligible(shelf)
+        if (enabled && shelf.isCarouselEnabled && shelf.carouselBuiltForCount == cards.size) {
+            return
+        }
+        if (!enabled && !shelf.isCarouselEnabled) {
+            return
+        }
+        if (enabled) {
+            attachShelfCarousel(shelf)
         } else {
-            val viewportW = shelf.rowScroll.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-            var cardsOnlyW = shelf.rowList.paddingLeft + shelf.rowList.paddingRight + (cards.size - 1) * dp(14)
-            for (r in cards) {
-                val cw = r.cardView.width.takeIf { it > 0 } ?: (r.cardView.layoutParams?.width ?: dp(120))
-                cardsOnlyW += cw
-            }
-            cardsOnlyW > viewportW + dp(12)
+            detachShelfCarousel(shelf)
         }
-        val changed = shelf.isCarouselEnabled != enabled
-        shelf.isCarouselEnabled = enabled
-        if (marker != null) {
-            val desiredVis = if (enabled) View.VISIBLE else View.GONE
-            if (marker.visibility != desiredVis) {
-                marker.visibility = desiredVis
+    }
+
+    private fun attachShelfCarousel(shelf: ShelfRef) {
+        detachShelfCarousel(shelf, rebuildChain = false, restoreScroll = false)
+        val cards = shelf.cardRefs
+        if (cards.size < 2) return
+
+        val hScroll = shelf.rowScroll
+        val rowList = shelf.rowList
+        val realFirst = cards.first()
+        val oldScrollX = hScroll.scrollX
+        val oldRealFirstLeft = realFirst.cardView.left
+        val hadRealLayout = realFirst.cardView.width > 0
+
+        val cloneCount = minOf(cards.size, MAX_CAROUSEL_CLONES_PER_SIDE)
+        val gapPx = dp(14)
+        val dividerW = dp(WRAP_DIVIDER_WIDTH_DP)
+
+        val leftDivider = createWrapDivider()
+        val rightDivider = createWrapDivider()
+        shelf.leftWrapDivider = leftDivider
+        shelf.rightWrapDivider = rightDivider
+
+        // Build right clones (movie 0..cloneCount-1) placed physically after the last movie.
+        rowList.addView(
+            rightDivider,
+            LinearLayout.LayoutParams(dividerW, dp(180)).apply { rightMargin = gapPx }
+        )
+        for (i in 0 until cloneCount) {
+            val realRef = cards[i]
+            val clone = createPosterCard(
+                displayEntry = realRef.displayEntry,
+                index = realRef.logicalGlobalIndex,
+                generation = scanGeneration.get(),
+                forceTmdb = false,
+                isClone = true,
+                isRightClone = true,
+                cloneOf = realRef
+            )
+            realRef.mirrorClones.add(clone)
+            shelf.rightClones.add(clone)
+            val lp = LinearLayout.LayoutParams(
+                clone.cardView.layoutParams.width,
+                dp(180)
+            ).apply {
+                if (i < cloneCount - 1) rightMargin = gapPx
             }
+            rowList.addView(clone.cardView, lp)
         }
-        val lastCardLp = cards.lastOrNull()?.cardView?.layoutParams as? LinearLayout.LayoutParams
-        val desiredLastMargin = if (enabled) dp(14) else 0
-        if (lastCardLp != null && lastCardLp.rightMargin != desiredLastMargin) {
-            lastCardLp.rightMargin = desiredLastMargin
+
+        // Build left clones (movie N-cloneCount..N-1) inserted physically before movie 0.
+        var insertIdx = 0
+        for (i in (cards.size - cloneCount) until cards.size) {
+            val realRef = cards[i]
+            val clone = createPosterCard(
+                displayEntry = realRef.displayEntry,
+                index = realRef.logicalGlobalIndex,
+                generation = scanGeneration.get(),
+                forceTmdb = false,
+                isClone = true,
+                isRightClone = false,
+                cloneOf = realRef
+            )
+            realRef.mirrorClones.add(clone)
+            shelf.leftClones.add(clone)
+            val lp = LinearLayout.LayoutParams(
+                clone.cardView.layoutParams.width,
+                dp(180)
+            ).apply { rightMargin = gapPx }
+            rowList.addView(clone.cardView, lp, insertIdx)
+            insertIdx++
+        }
+        rowList.addView(
+            leftDivider,
+            LinearLayout.LayoutParams(dividerW, dp(180)).apply { rightMargin = gapPx },
+            insertIdx
+        )
+
+        // Ensure the real last card now has the standard gap before rightDivider.
+        val lastCardLp = cards.last().cardView.layoutParams as? LinearLayout.LayoutParams
+        if (lastCardLp != null && lastCardLp.rightMargin != gapPx) {
+            lastCardLp.rightMargin = gapPx
             cards.last().cardView.layoutParams = lastCardLp
         }
-        if (changed) {
+
+        shelf.allPhysicalCards.clear()
+        shelf.allPhysicalCards.addAll(shelf.leftClones)
+        shelf.allPhysicalCards.addAll(cards)
+        shelf.allPhysicalCards.addAll(shelf.rightClones)
+        shelf.isCarouselEnabled = true
+        shelf.carouselBuiltForCount = cards.size
+
+        // Estimate the left prefix offset immediately so even pre-layout focus feels seamless.
+        var leftPrefixPx = dividerW + gapPx
+        for (c in shelf.leftClones) {
+            leftPrefixPx += (c.cardView.layoutParams?.width ?: dp(120)) + gapPx
+        }
+        if (hadRealLayout) {
+            hScroll.scrollTo((oldScrollX + leftPrefixPx).coerceAtLeast(0), 0)
+        }
+
+        // Exact post-layout correction so real(0) stays on the EXACT same pixel with 0px shift.
+        val vto = rowList.viewTreeObserver
+        if (vto.isAlive) {
+            vto.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    val currentVto = rowList.viewTreeObserver
+                    if (currentVto.isAlive) {
+                        currentVto.removeOnGlobalLayoutListener(this)
+                    }
+                    if (isFinishing || isDestroyed || !shelf.isCarouselEnabled || realFirst.cardView.parent == null) {
+                        return
+                    }
+                    if (hadRealLayout) {
+                        val deltaX = realFirst.cardView.left - oldRealFirstLeft
+                        val exactX = (oldScrollX + deltaX).coerceIn(0, (rowList.width - hScroll.width).coerceAtLeast(0))
+                        hScroll.scrollTo(exactX, 0)
+                    } else {
+                        val remembered = (lastSelectedInShelf[shelf.category] ?: 0).coerceIn(0, cards.lastIndex)
+                        val targetCard = cards[remembered].cardView
+                        val margin = rowList.paddingLeft
+                        val viewW = hScroll.width
+                        val targetX = if (viewW > 0 && targetCard.width > 0) {
+                            (targetCard.left - margin).coerceIn(0, (rowList.width - viewW).coerceAtLeast(0))
+                        } else {
+                            (realFirst.cardView.left - rowList.paddingLeft).coerceAtLeast(0)
+                        }
+                        hScroll.scrollTo(targetX, 0)
+                    }
+                }
+            })
+        }
+
+        rebuildRowFocusChain()
+    }
+
+    private fun detachShelfCarousel(
+        shelf: ShelfRef,
+        rebuildChain: Boolean = true,
+        restoreScroll: Boolean = true
+    ) {
+        if (carouselNormalizeTarget != null &&
+            (shelf.leftClones.contains(carouselNormalizeTarget) || shelf.rightClones.contains(carouselNormalizeTarget))
+        ) {
+            carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+            carouselNormalizeRunnable = null
+            carouselNormalizeTarget = null
+        }
+
+        val rowList = shelf.rowList
+        val hScroll = shelf.rowScroll
+        val focusedClone = (shelf.leftClones + shelf.rightClones).firstOrNull { it.cardView.hasFocus() }
+        if (focusedClone != null) {
+            val realTarget = focusedClone.mirrorTarget
+            if (realTarget != null && realTarget.cardView.parent != null) {
+                isNormalizingCarouselFocus = true
+                try {
+                    snapCardVisualState(focusedClone, focused = false, selected = false, anyCardFocused = true)
+                    snapCardVisualState(realTarget, focused = true, selected = true, anyCardFocused = true)
+                    realTarget.cardView.requestFocus()
+                    lastFocusedPhysicalRef = realTarget
+                } finally {
+                    isNormalizingCarouselFocus = false
+                }
+            }
+        }
+
+        for (c in shelf.leftClones) {
+            c.alphaAnimator?.cancel()
+            c.alphaAnimator = null
+            c.cardView.animate().cancel()
+            c.glowView.animate().cancel()
+            c.mirrorTarget?.mirrorClones?.remove(c)
+            rowList.removeView(c.cardView)
+        }
+        for (c in shelf.rightClones) {
+            c.alphaAnimator?.cancel()
+            c.alphaAnimator = null
+            c.cardView.animate().cancel()
+            c.glowView.animate().cancel()
+            c.mirrorTarget?.mirrorClones?.remove(c)
+            rowList.removeView(c.cardView)
+        }
+        shelf.leftWrapDivider?.let { rowList.removeView(it) }
+        shelf.rightWrapDivider?.let { rowList.removeView(it) }
+        shelf.leftClones.clear()
+        shelf.rightClones.clear()
+        shelf.leftWrapDivider = null
+        shelf.rightWrapDivider = null
+        shelf.isCarouselEnabled = false
+        shelf.carouselBuiltForCount = 0
+
+        val lastCard = shelf.cardRefs.lastOrNull()
+        val lastLp = lastCard?.cardView?.layoutParams as? LinearLayout.LayoutParams
+        if (lastLp != null && lastLp.rightMargin != 0) {
+            lastLp.rightMargin = 0
+            lastCard.cardView.layoutParams = lastLp
+        }
+
+        shelf.allPhysicalCards.clear()
+        shelf.allPhysicalCards.addAll(shelf.cardRefs)
+
+        if (restoreScroll) {
+            hScroll.scrollTo(0, 0)
+        }
+        if (rebuildChain) {
             rebuildRowFocusChain()
         }
     }
 
-    private fun wrapShelfFocus(shelf: ShelfRef, toStart: Boolean) {
-        if (!shelf.isCarouselEnabled || shelf.cardRefs.size < 2) return
-        val targetRef = if (toStart) shelf.cardRefs.first() else shelf.cardRefs.last()
-        targetRef.cardView.requestFocus()
+    private fun snapCardVisualState(
+        ref: PosterCardRef,
+        focused: Boolean,
+        selected: Boolean,
+        anyCardFocused: Boolean
+    ) {
+        val desiredState = when {
+            focused -> 2
+            selected -> 1
+            else -> 0
+        }
+        if (ref.borderState != desiredState) {
+            ref.borderState = desiredState
+            ref.borderView.background = borderDrawableForState(desiredState)
+        }
+        val targetAlpha = when {
+            focused -> 1f
+            !anyCardFocused && selected -> 1f
+            anyCardFocused -> 0.80f
+            else -> 0.88f
+        }
+        ref.alphaAnimator?.cancel()
+        ref.alphaAnimator = null
+        ref.alphaTarget = targetAlpha
+        ref.cardView.alpha = targetAlpha
+
+        val desiredScale = if (focused) CARD_FOCUS_SCALE else 1f
+        ref.cardView.animate().cancel()
+        ref.scaleTarget = desiredScale
+        ref.cardView.scaleX = desiredScale
+        ref.cardView.scaleY = desiredScale
+
+        val desiredElev = if (focused) dp(CARD_FOCUS_ELEVATION_DP).toFloat() else 0f
+        ref.cardView.elevation = desiredElev
+        ref.frontWrap.elevation = 0f
+        ref.borderView.elevation = 0f
+
+        ref.glowView.animate().cancel()
+        ref.glowView.alpha = if (focused) 1f else 0f
+    }
+
+    private fun scheduleCarouselNormalize(shelf: ShelfRef, cloneRef: PosterCardRef, rapid: Boolean) {
+        carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        carouselNormalizeRunnable = null
+        carouselNormalizeTarget = cloneRef
+
+        val posInClones = if (cloneRef.isRightClone) {
+            shelf.rightClones.indexOf(cloneRef)
+        } else {
+            shelf.leftClones.indexOf(cloneRef)
+        }
+        val nearOuterEdge = if (cloneRef.isRightClone) {
+            posInClones >= (shelf.rightClones.size - 2)
+        } else {
+            posInClones in 0..1
+        }
+
+        val task = Runnable {
+            carouselNormalizeRunnable = null
+            carouselNormalizeTarget = null
+            normalizeCloneToReal(shelf, cloneRef)
+        }
+        carouselNormalizeRunnable = task
+        if (rapid || nearOuterEdge) {
+            mainHandler.post(task)
+        } else {
+            mainHandler.postDelayed(task, 260L)
+        }
+    }
+
+    private fun normalizeCloneToReal(shelf: ShelfRef, cloneRef: PosterCardRef) {
+        if (isFinishing || isDestroyed || !shelf.isCarouselEnabled || !cloneRef.isClone) return
+        val realRef = cloneRef.mirrorTarget ?: return
+        if (cloneRef.cardView.parent == null || realRef.cardView.parent == null) return
+        if (!cloneRef.cardView.hasFocus() && currentFocus !== cloneRef.cardView) return
+        val hScroll = shelf.rowScroll
+        val rowList = shelf.rowList
+        if (hScroll.width <= 0 || cloneRef.cardView.width <= 0 || realRef.cardView.width <= 0) return
+
+        val deltaX = realRef.cardView.left - cloneRef.cardView.left
+        val maxScroll = (rowList.width - hScroll.width).coerceAtLeast(0)
+        val targetScrollX = (hScroll.scrollX + deltaX).coerceIn(0, maxScroll)
+
         ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
         ensureVisibleRunnable = null
-        val hScroll = shelf.rowScroll
-        val targetScrollX = if (toStart) {
-            0
-        } else {
-            (shelf.rowList.width - hScroll.width).coerceAtLeast(0)
-        }
-        hScroll.scrollTo(targetScrollX, 0)
-        hScroll.post {
-            if (!isFinishing && !isDestroyed && targetRef.cardView.parent != null) {
-                val settledX = if (toStart) 0 else (shelf.rowList.width - hScroll.width).coerceAtLeast(0)
-                hScroll.scrollTo(settledX, 0)
+
+        isNormalizingCarouselFocus = true
+        try {
+            // Shift scrollX FIRST so realRef occupies the exact screen pixel cloneRef just stood on,
+            // preventing HorizontalScrollView.requestChildFocus from triggering any auto-scroll.
+            hScroll.scrollTo(targetScrollX, 0)
+            snapCardVisualState(cloneRef, focused = false, selected = false, anyCardFocused = true)
+            snapCardVisualState(realRef, focused = true, selected = true, anyCardFocused = true)
+            realRef.cardView.requestFocus()
+            if (hScroll.scrollX != targetScrollX) {
+                hScroll.scrollTo(targetScrollX, 0)
             }
+            lastFocusedPhysicalRef = realRef
+            lastBorderSelectedIdx = realRef.logicalGlobalIndex
+            lastBorderAnyFocused = true
+            borderStateDirty = false
+        } finally {
+            isNormalizingCarouselFocus = false
         }
-        showCarouselWrapHint(toStart)
     }
 
     private fun showCarouselWrapHint(toStart: Boolean) {
@@ -4392,23 +4809,15 @@ class MainActivity : Activity() {
         // Pressing UP from ANY card goes directly to Play / Info / Episodes / Delete for that exact item;
         // pressing DOWN drops straight to the bottom category tabs to switch between Movies / TV Shows / Other.
         for (shelf in renderedShelves) {
-            val cards = shelf.cardRefs
-            if (cards.isEmpty()) continue
+            val physical = if (shelf.allPhysicalCards.isNotEmpty()) shelf.allPhysicalCards else shelf.cardRefs
+            if (physical.isEmpty()) continue
             val downTabId = categoryTabs[shelf.category]?.id ?: activeTab?.id
-            for (i in cards.indices) {
-                val card = cards[i].cardView
+            for (i in physical.indices) {
+                val card = physical[i].cardView
                 card.nextFocusUpId = heroPlayBtn.id
                 card.nextFocusDownId = downTabId ?: card.id
-                card.nextFocusLeftId = when {
-                    i > 0 -> cards[i - 1].cardView.id
-                    shelf.isCarouselEnabled && cards.size >= 2 -> cards.last().cardView.id
-                    else -> card.id
-                }
-                card.nextFocusRightId = when {
-                    i < cards.lastIndex -> cards[i + 1].cardView.id
-                    shelf.isCarouselEnabled && cards.size >= 2 -> cards.first().cardView.id
-                    else -> card.id
-                }
+                card.nextFocusLeftId = if (i > 0) physical[i - 1].cardView.id else card.id
+                card.nextFocusRightId = if (i < physical.lastIndex) physical[i + 1].cardView.id else card.id
             }
         }
     }
@@ -4449,12 +4858,36 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun mirrorBadgeToClones(realRef: PosterCardRef) {
+        if (realRef.isClone || realRef.mirrorClones.isEmpty()) return
+        val txt = realRef.badgeLabel.text
+        val color = realRef.badgeLabel.currentTextColor
+        val vis = realRef.badgeLabel.visibility
+        for (clone in realRef.mirrorClones) {
+            clone.badgeLabel.text = txt
+            clone.badgeLabel.setTextColor(color)
+            clone.badgeLabel.visibility = vis
+        }
+    }
+
+    private fun mirrorArtworkToClones(realRef: PosterCardRef, bitmap: Bitmap) {
+        if (realRef.isClone || realRef.mirrorClones.isEmpty() || bitmap.isRecycled) return
+        val artTag = realRef.thumb.tag
+        for (clone in realRef.mirrorClones) {
+            clone.thumb.tag = artTag
+            clone.thumb.animate().cancel()
+            clone.thumb.setImageBitmap(bitmap)
+            clone.thumb.alpha = 1f
+        }
+    }
+
     private fun updateCardBadge(ref: PosterCardRef, durationMs: Long) {
         val displayEntry = ref.displayEntry
         if (displayEntry.isGroupedShow) {
             ref.badgeLabel.text = "${displayEntry.items.size} eps"
             ref.badgeLabel.setTextColor(0xFFFDE68A.toInt())
             ref.badgeLabel.visibility = View.VISIBLE
+            mirrorBadgeToClones(ref)
             return
         }
         val tmdb = lookupTmdbEntry(ref.item, durationMs)
@@ -4462,25 +4895,38 @@ class MainActivity : Activity() {
             ref.badgeLabel.text = if (tmdb.endEpisode > tmdb.episodeNumber) "S${tmdb.seasonNumber} E${tmdb.episodeNumber}–${tmdb.endEpisode}" else "S${tmdb.seasonNumber} E${tmdb.episodeNumber}"
             ref.badgeLabel.setTextColor(0xFFFDE68A.toInt())
             ref.badgeLabel.visibility = View.VISIBLE
+            mirrorBadgeToClones(ref)
             return
         }
         // Movie and personal video runtimes live in the Hero metadata bar, not on the card corner.
         ref.badgeLabel.visibility = View.GONE
+        mirrorBadgeToClones(ref)
     }
 
     private fun createPosterCard(
         displayEntry: DisplayEntry,
         index: Int,
         generation: Int,
-        forceTmdb: Boolean
+        forceTmdb: Boolean,
+        isClone: Boolean = false,
+        isRightClone: Boolean = false,
+        cloneOf: PosterCardRef? = null
     ): PosterCardRef {
         val item = displayEntry.primaryItem
         val cachedMeta = videoMetaCache[cacheKey(item)]
         val effectiveDuration = if (item.durationMs > 0L) item.durationMs else cachedMeta?.durationMs ?: 0L
         val cachedTmdb = lookupTmdbEntry(item, effectiveDuration)
-        val hasPosterMode = cachedTmdb != null && cachedTmdb.matched && cachedTmdb.posterFile.isNotEmpty()
+        val hasPosterMode = if (cloneOf != null) {
+            cloneOf.fallbackFooter.visibility == View.GONE
+        } else {
+            cachedTmdb != null && cachedTmdb.matched && cachedTmdb.posterFile.isNotEmpty()
+        }
         val isGrouped = displayEntry.isGroupedShow
-        val frontWidth = if (hasPosterMode) dp(120) else dp(208)
+        val frontWidth = if (cloneOf != null) {
+            cloneOf.frontWrap.layoutParams?.width?.takeIf { it > 0 } ?: if (hasPosterMode) dp(120) else dp(208)
+        } else {
+            if (hasPosterMode) dp(120) else dp(208)
+        }
         val outerWidth = if (isGrouped) frontWidth + dp(8) else frontWidth
 
         val card = FrameLayout(this).apply {
@@ -4494,6 +4940,27 @@ class MainActivity : Activity() {
 
         val cardOuterRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat()
         val stackStrokeCornerPx = (cardOuterRadiusPx - dp(1) * 0.5f).coerceAtLeast(0f)
+
+        // Perfectly symmetric, hardware-rendered warm gold glow centered behind the card.
+        // Replaces Android's directional overhead-spotlight elevation shadow (which drifted sideways).
+        val glowOutsetPx = dp(CARD_GLOW_OUTSET_DP)
+        val glowView = View(this).apply {
+            background = glowDrawableForCard()
+            outlineProvider = null
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        card.addView(
+            glowView,
+            FrameLayout.LayoutParams(
+                frontWidth + glowOutsetPx * 2,
+                dp(180) + glowOutsetPx * 2,
+                Gravity.BOTTOM or Gravity.START
+            ).apply {
+                leftMargin = -glowOutsetPx
+                bottomMargin = -glowOutsetPx
+            }
+        )
 
         // Subtle Netflix-style peeking cards behind a stacked TV show poster.
         val stackBack2 = View(this).apply {
@@ -4645,12 +5112,32 @@ class MainActivity : Activity() {
             thumb = thumb,
             previewThumb = previewThumb,
             borderView = borderView,
+            glowView = glowView,
             badgeLabel = badgeLabel,
             fallbackFooter = fallbackFooter,
             fallbackTitle = fallbackTitle,
-            borderState = 0
+            borderState = 0,
+            logicalGlobalIndex = index,
+            isClone = isClone,
+            isRightClone = isRightClone,
+            mirrorTarget = cloneOf
         )
-        updateCardBadge(ref, effectiveDuration)
+
+        if (cloneOf != null) {
+            fallbackTitle.text = cloneOf.fallbackTitle.text
+            thumb.contentDescription = cloneOf.thumb.contentDescription
+            badgeLabel.text = cloneOf.badgeLabel.text
+            badgeLabel.setTextColor(cloneOf.badgeLabel.currentTextColor)
+            badgeLabel.visibility = cloneOf.badgeLabel.visibility
+            thumb.tag = cloneOf.thumb.tag
+            val srcBitmap = (cloneOf.thumb.drawable as? BitmapDrawable)?.bitmap
+            if (srcBitmap != null && !srcBitmap.isRecycled) {
+                thumb.setImageBitmap(srcBitmap)
+                thumb.alpha = 1f
+            }
+        } else {
+            updateCardBadge(ref, effectiveDuration)
+        }
 
         card.setOnClickListener {
             if (displayEntry.isGroupedShow) {
@@ -4659,47 +5146,55 @@ class MainActivity : Activity() {
                 openInTclPlayer(displayEntry.primaryItem)
             }
         }
-        card.setOnKeyListener { _, keyCode, event ->
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                val shelf = renderedShelves.firstOrNull { it.category == displayEntry.category }
-                if (shelf != null && shelf.isCarouselEnabled && shelf.cardRefs.size >= 2) {
-                    val isFirst = shelf.cardRefs.first().cardView === card
-                    val isLast = shelf.cardRefs.last().cardView === card
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && isLast) {
-                        wrapShelfFocus(shelf, toStart = true)
-                        return@setOnKeyListener true
-                    }
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && isFirst) {
-                        wrapShelfFocus(shelf, toStart = false)
-                        return@setOnKeyListener true
-                    }
-                }
-            }
-            false
-        }
         card.setOnFocusChangeListener { _, focused ->
+            if (isNormalizingCarouselFocus) return@setOnFocusChangeListener
             if (focused) {
                 focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusLostCheckRunnable = null
+                carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+                carouselNormalizeRunnable = null
+                carouselNormalizeTarget = null
+
+                val prevPhysical = lastFocusedPhysicalRef
+                lastFocusedPhysicalRef = ref
+                if (prevPhysical != null && !prevPhysical.isClone && ref.isClone) {
+                    showCarouselWrapHint(toStart = ref.isRightClone)
+                }
+
                 // Run selectItem first so lastIsRapidScroll reflects this keypress before zoom/scroll run.
-                val shelfNow = selectItem(index, knownFocusedRef = ref)
+                val logicalIdx = if (ref.logicalGlobalIndex >= 0) ref.logicalGlobalIndex else index
+                val shelfNow = selectItem(logicalIdx, knownFocusedRef = ref)
                 animateCardFocus(ref, focused = true, rapid = lastIsRapidScroll)
                 ensureVisibleWithMargin(card, shelf = shelfNow, instant = lastIsRapidScroll)
-                val metaNow = videoMetaCache[cacheKey(item)]
-                val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
-                if (!lastIsRapidScroll && !isTmdbMatched(item, durNow)) {
-                    scheduleHoverPreview(item, thumb, previewThumb, durNow)
+                if (!ref.isClone) {
+                    val metaNow = videoMetaCache[cacheKey(item)]
+                    val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
+                    if (!lastIsRapidScroll && !isTmdbMatched(item, durNow)) {
+                        scheduleHoverPreview(item, thumb, previewThumb, durNow)
+                    } else {
+                        stopHoverPreview()
+                    }
                 } else {
                     stopHoverPreview()
+                    if (shelfNow != null && shelfNow.isCarouselEnabled) {
+                        scheduleCarouselNormalize(shelfNow, ref, rapid = lastIsRapidScroll)
+                    }
                 }
             } else {
+                if (carouselNormalizeTarget === ref) {
+                    carouselNormalizeRunnable?.let { mainHandler.removeCallbacks(it) }
+                    carouselNormalizeRunnable = null
+                    carouselNormalizeTarget = null
+                }
                 if (activePreviewThumb === previewThumb) stopHoverPreview()
                 animateCardFocus(ref, focused = false, rapid = lastIsRapidScroll)
-                applyCardBorderAndAlpha(ref, isFocused = false, isSelected = index == selectedIndex, anyCardFocused = true, rapid = lastIsRapidScroll)
+                val stillSelected = !ref.isClone && ref.logicalGlobalIndex == selectedIndex
+                applyCardBorderAndAlpha(ref, isFocused = false, isSelected = stillSelected, anyCardFocused = true, rapid = lastIsRapidScroll)
                 focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
                 val checkTask = Runnable {
                     focusLostCheckRunnable = null
-                    if (!isFinishing && !isDestroyed && !renderedRows.any { it.cardView.hasFocus() }) {
+                    val anyFocused = renderedShelves.any { s -> s.allPhysicalCards.any { it.cardView.hasFocus() } }
+                    if (!isFinishing && !isDestroyed && !anyFocused) {
                         updatePosterSelectionBorders(forceFull = true)
                     }
                 }
@@ -4708,7 +5203,9 @@ class MainActivity : Activity() {
             }
         }
 
-        loadThumbnailAndMetaAsync(ref, generation, forceTmdb)
+        if (!isClone) {
+            loadThumbnailAndMetaAsync(ref, generation, forceTmdb)
+        }
         return ref
     }
 
@@ -4732,6 +5229,13 @@ class MainActivity : Activity() {
                 borderLp.width = targetBorderW
                 ref.borderView.layoutParams = borderLp
             }
+            val glowOutsetPx = dp(CARD_GLOW_OUTSET_DP)
+            val glowLp = ref.glowView.layoutParams as? FrameLayout.LayoutParams
+            val targetGlowW = frontW + glowOutsetPx * 2
+            if (glowLp != null && glowLp.width != targetGlowW) {
+                glowLp.width = targetGlowW
+                ref.glowView.layoutParams = glowLp
+            }
             val b1Lp = ref.stackBack1.layoutParams as? FrameLayout.LayoutParams
             if (b1Lp != null && b1Lp.width != frontW) {
                 b1Lp.width = frontW
@@ -4748,12 +5252,10 @@ class MainActivity : Activity() {
                 ref.cardView.layoutParams = lp
             }
             inner.requestLayout()
-            val ownerShelf = renderedShelves.firstOrNull { it.category == ref.displayEntry.category }
-            if (ownerShelf != null) {
-                ownerShelf.rowScroll.post {
-                    if (!isFinishing && !isDestroyed) {
-                        refreshShelfCarouselState(ownerShelf)
-                    }
+            if (!ref.isClone) {
+                val ownerShelf = renderedShelves.firstOrNull { it.category == ref.displayEntry.category }
+                if (ownerShelf != null) {
+                    scheduleRefreshShelfCarousel(ownerShelf, delayMs = 80L)
                 }
             }
             if (ref.cardView.hasFocus()) {
@@ -4773,6 +5275,11 @@ class MainActivity : Activity() {
         } else {
             ref.thumb.setImageBitmap(bitmap)
             ref.thumb.alpha = 1f
+        }
+        if (!ref.isClone && ref.mirrorClones.isNotEmpty()) {
+            for (clone in ref.mirrorClones) {
+                applyPosterModeToCard(clone, bitmap)
+            }
         }
     }
 
@@ -4985,6 +5492,7 @@ class MainActivity : Activity() {
             ref.thumb.tag = null
             ref.thumb.setImageBitmap(cachedBitmap)
             ref.thumb.alpha = 1f
+            mirrorArtworkToClones(ref, cachedBitmap)
         }
 
         if (hasCompleteMeta && (cachedPoster != null || (cachedBitmap != null && !cachedBitmap.isRecycled))) {
@@ -5082,6 +5590,7 @@ class MainActivity : Activity() {
                     } else {
                         ref.thumb.alpha = 1f
                     }
+                    mirrorArtworkToClones(ref, finalBitmap)
                 }
                 updateCardBadge(ref, finalDuration)
                 if (renderedRows.getOrNull(selectedIndex)?.item?.path == item.path) {
@@ -5198,6 +5707,10 @@ class MainActivity : Activity() {
                 if (entry.displayTitle.isNotEmpty()) {
                     ref.thumb.contentDescription = "Artwork for ${entry.displayTitle}"
                     ref.fallbackTitle.text = entry.displayTitle
+                    for (clone in ref.mirrorClones) {
+                        clone.thumb.contentDescription = ref.thumb.contentDescription
+                        clone.fallbackTitle.text = entry.displayTitle
+                    }
                 }
                 if (finalArt != null && !finalArt.isRecycled) {
                     if (hasDedicatedPoster) {
@@ -5206,6 +5719,7 @@ class MainActivity : Activity() {
                         ref.thumb.tag = TAG_TMDB_ART
                         ref.thumb.setImageBitmap(finalArt)
                         ref.thumb.alpha = 1f
+                        mirrorArtworkToClones(ref, finalArt)
                     }
                 }
                 updateCardBadge(ref, durationMs)
@@ -8095,6 +8609,96 @@ class MainActivity : Activity() {
             override fun newDrawable(): Drawable = CardBorderDrawable(
                 outerRadiusPx, outerInsetPx, strokeWidthPx, strokeColor, fillColor
             )
+            override fun getChangingConfigurations(): Int = 0
+        }
+    }
+
+    // Perfectly centered, hardware-accelerated warm-gold outer halo built from concentric
+    // rounded-rect layers. Replaces Android 9+'s directional overhead spotlight elevation shadow
+    // so the glow sits identically dead-center on left, center, and right shelf cards (API 23-35).
+    private class CardGlowDrawable(
+        private val cardRadiusPx: Float,
+        private val glowOutsetPx: Float,
+        private val glowColor: Int
+    ) : Drawable() {
+
+        private val layerCount = 10
+        private val layerAlphas = intArrayOf(4, 6, 8, 11, 14, 17, 20, 23, 25, 28)
+        private val layerRects = Array(layerCount) { RectF() }
+        private val layerRadii = FloatArray(layerCount)
+        private val layerPaints = Array(layerCount) { idx ->
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.argb(
+                    layerAlphas[idx],
+                    Color.red(glowColor),
+                    Color.green(glowColor),
+                    Color.blue(glowColor)
+                )
+            }
+        }
+        private var currentAlpha = 255
+        private var boundsReady = false
+
+        override fun onBoundsChange(bounds: Rect) {
+            super.onBoundsChange(bounds)
+            rebuildLayers(bounds)
+        }
+
+        private fun rebuildLayers(b: Rect) {
+            if (b.isEmpty) {
+                boundsReady = false
+                return
+            }
+            val stepPx = glowOutsetPx / layerCount.toFloat()
+            for (i in 0 until layerCount) {
+                val inset = stepPx * i
+                val r = layerRects[i]
+                r.set(
+                    b.left + inset,
+                    b.top + inset,
+                    b.right - inset,
+                    b.bottom - inset
+                )
+                val maxR = (kotlin.math.min(r.width(), r.height()) * 0.5f).coerceAtLeast(0f)
+                val spreadRemaining = (glowOutsetPx - inset).coerceAtLeast(0f)
+                layerRadii[i] = (cardRadiusPx + spreadRemaining).coerceIn(0f, maxR)
+            }
+            boundsReady = true
+        }
+
+        override fun draw(canvas: Canvas) {
+            if (!boundsReady) rebuildLayers(bounds)
+            if (!boundsReady) return
+            for (i in 0 until layerCount) {
+                val r = layerRects[i]
+                if (r.width() > 0f && r.height() > 0f) {
+                    canvas.drawRoundRect(r, layerRadii[i], layerRadii[i], layerPaints[i])
+                }
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            if (currentAlpha == alpha) return
+            currentAlpha = alpha
+            for (i in 0 until layerCount) {
+                layerPaints[i].alpha = (layerAlphas[i] * alpha) / 255
+            }
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+            for (i in 0 until layerCount) {
+                layerPaints[i].colorFilter = colorFilter
+            }
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+
+        override fun getConstantState(): ConstantState = object : ConstantState() {
+            override fun newDrawable(): Drawable = CardGlowDrawable(cardRadiusPx, glowOutsetPx, glowColor)
             override fun getChangingConfigurations(): Int = 0
         }
     }

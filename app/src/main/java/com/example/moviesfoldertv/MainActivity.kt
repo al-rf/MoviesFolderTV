@@ -17,8 +17,17 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Drawable
@@ -152,7 +161,11 @@ class MainActivity : Activity() {
         val badgeLabel: TextView,
         val fallbackFooter: LinearLayout,
         val fallbackTitle: TextView,
-        var borderState: Int = -1
+        var borderState: Int = -1,
+        var shelfIndex: Int = -1,
+        var alphaTarget: Float = 1f,
+        var alphaAnimator: ObjectAnimator? = null,
+        var scaleTarget: Float = 1f
     )
 
     private data class StorageSnapshot(
@@ -195,6 +208,9 @@ class MainActivity : Activity() {
     private var activeCategory: ShelfCategory = ShelfCategory.MOVIES
     private val lastSelectedInShelf = mutableMapOf<ShelfCategory, Int>()
     private lateinit var subtitle: TextView
+    private lateinit var brandIconFrame: FrameLayout
+    private lateinit var brandWordmark: WiesflixWordmarkView
+    private lateinit var idleBrandScrim: View
     private lateinit var heroSection: LinearLayout
     private lateinit var heroTitleSlot: FrameLayout
     private lateinit var heroTitleLogo: ImageView
@@ -281,6 +297,7 @@ class MainActivity : Activity() {
     private val backdropGeneration = AtomicInteger(0)
     private val logoGeneration = AtomicInteger(0)
     private val focusInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private val idleEaseInterpolator = PathInterpolator(0.35f, 0.0f, 0.25f, 1.0f)
     private var backdropDebounceRunnable: Runnable? = null
     private var currentHeroKey: String? = null
     private var backdropParallaxX: Float = 0f
@@ -423,6 +440,9 @@ class MainActivity : Activity() {
         private const val MIN_PREVIEW_DURATION_MS = 6_000L
         private const val BACKDROP_REST_SCALE = 1.045f
         private const val BACKDROP_PARALLAX_DP = 22
+        private const val CARD_CORNER_RADIUS_DP = 10
+        private const val CARD_FOCUS_SCALE = 1.075f
+        private const val CARD_FOCUS_ELEVATION_DP = 18
         private const val IDLE_SHOWCASE_DELAY_MS = 25_000L
         private const val TAG_TMDB_ART = "tmdb_art"
         private val SORT_LEADING_ARTICLE_REGEX = Regex("""^(the|a|an)\s+""", RegexOption.IGNORE_CASE)
@@ -485,6 +505,7 @@ class MainActivity : Activity() {
         StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
         tmdbStore = TmdbMetadataStore(applicationContext)
         buildScreen()
+        brandWordmark.playForwardIntro(delayMs = 220L)
         registerUsbMountReceiver()
         requestPermissionsOrScan()
     }
@@ -643,6 +664,7 @@ class MainActivity : Activity() {
         idleShowcaseRunnable = null
         idleKenBurnsAnimator?.cancel()
         idleKenBurnsAnimator = null
+        if (::brandWordmark.isInitialized) brandWordmark.stopAndRestore()
         stopFolderWatchers()
         usbMountRunnable?.let { mainHandler.removeCallbacks(it) }
         usbMountRunnable = null
@@ -755,6 +777,23 @@ class MainActivity : Activity() {
         }
         root.addView(backdropScrim, FrameLayout.LayoutParams(-1, -1))
 
+        // Soft top-left corner shade that fades in gently during idle mode so the icon & wordmark stay legible.
+        idleBrandScrim = View(this).apply {
+            background = GradientDrawable().apply {
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                gradientRadius = dp(430).toFloat()
+                setGradientCenter(0.08f, 0.04f)
+                colors = intArrayOf(
+                    0xB809090C.toInt(),
+                    0x6609090C.toInt(),
+                    0x0009090C
+                )
+            }
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        root.addView(idleBrandScrim, FrameLayout.LayoutParams(-1, -1))
+
         val foreground = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = true
@@ -767,9 +806,11 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(40), dp(16), dp(40), dp(6))
             setBackgroundColor(Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
         }
 
-        val iconFrame = FrameLayout(this).apply {
+        brandIconFrame = FrameLayout(this).apply {
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
@@ -782,13 +823,10 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             contentDescription = "Wiesflix app icon"
         }
-        iconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
-        header.addView(iconFrame, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(13); gravity = Gravity.CENTER_VERTICAL })
+        brandIconFrame.addView(iconView, FrameLayout.LayoutParams(-1, -1))
+        header.addView(brandIconFrame, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(13); gravity = Gravity.CENTER_VERTICAL })
 
-        val brandWordmark = ImageView(this).apply {
-            setImageResource(R.drawable.wiesflix_wordmark)
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_START
+        brandWordmark = WiesflixWordmarkView(this, brandIconFrame, mainHandler).apply {
             contentDescription = "Wiesflix"
         }
         header.addView(
@@ -1611,10 +1649,14 @@ class MainActivity : Activity() {
             else -> 0x26FFFFFF
         }
         val strokeWidth = if (focused) dp(3) else dp(1)
+        val outerRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat()
+        // GradientDrawable insets strokes by strokeWidth/2 and keeps cornerRadius on the inset path,
+        // so subtracting half the stroke aligns the outer border curve identically with frontWrap's outline.
+        val strokeCornerRadius = (outerRadiusPx - strokeWidth * 0.5f).coerceAtLeast(0f)
         val fill = if (focused) 0x0CFFFFFF else Color.TRANSPARENT
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(10).toFloat()
+            cornerRadius = strokeCornerRadius
             setColor(fill)
             setStroke(strokeWidth, strokeColor)
         }
@@ -1658,25 +1700,50 @@ class MainActivity : Activity() {
             anyCardFocused -> 0.80f
             else -> 0.88f
         }
-        if (kotlin.math.abs(r.cardView.alpha - targetAlpha) > 0.01f) {
-            r.cardView.animate().cancel()
-            if (rapid) {
-                r.cardView.alpha = targetAlpha
-            } else {
-                r.cardView.animate()
-                    .alpha(targetAlpha)
-                    .setDuration(170L)
-                    .setInterpolator(focusInterpolator)
-                    .start()
+        if (kotlin.math.abs(r.cardView.alpha - targetAlpha) <= 0.01f && r.alphaTarget == targetAlpha) {
+            return
+        }
+        if (!rapid && r.alphaAnimator != null && r.alphaTarget == targetAlpha) {
+            return
+        }
+        // Animate alpha on its own ObjectAnimator so it NEVER cancels cardView.animate() scaleX/scaleY zoom.
+        r.alphaAnimator?.cancel()
+        r.alphaAnimator = null
+        r.alphaTarget = targetAlpha
+        if (rapid || kotlin.math.abs(r.cardView.alpha - targetAlpha) <= 0.01f) {
+            r.cardView.alpha = targetAlpha
+        } else {
+            val anim = ObjectAnimator.ofFloat(r.cardView, View.ALPHA, r.cardView.alpha, targetAlpha).apply {
+                duration = 170L
+                interpolator = focusInterpolator
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (r.alphaAnimator === animation) {
+                            r.alphaAnimator = null
+                        }
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (r.alphaAnimator === animation) {
+                            r.alphaAnimator = null
+                        }
+                    }
+                })
             }
+            r.alphaAnimator = anim
+            anim.start()
         }
     }
 
-    private fun updatePosterSelectionBorders(forceFull: Boolean = false, rapid: Boolean = false) {
+    private fun updatePosterSelectionBorders(
+        forceFull: Boolean = false,
+        rapid: Boolean = false,
+        knownFocusedRef: PosterCardRef? = null
+    ) {
         if (renderedRows.isEmpty()) return
         val activeShelf = renderedShelves.firstOrNull { it.category == activeCategory }
         val activeCards = activeShelf?.cardRefs ?: renderedRows
-        val anyCardFocused = activeCards.any { it.cardView.hasFocus() }
+        val anyCardFocused = if (knownFocusedRef != null) true else activeCards.any { it.cardView.hasFocus() }
         val prevIdx = lastBorderSelectedIdx
         val canPatchOnlyTwo = !forceFull &&
             !borderStateDirty &&
@@ -1686,15 +1753,21 @@ class MainActivity : Activity() {
 
         if (canPatchOnlyTwo) {
             val prevRef = renderedRows[prevIdx]
-            applyCardBorderAndAlpha(prevRef, prevRef.cardView.hasFocus(), false, anyCardFocused, rapid)
+            val prevFocused = prevRef !== knownFocusedRef && prevRef.cardView.hasFocus()
+            if (rapid && !prevFocused && (prevRef.scaleTarget != 1f || prevRef.cardView.scaleX != 1f)) {
+                animateCardFocus(prevRef, focused = false, rapid = true)
+            }
+            applyCardBorderAndAlpha(prevRef, prevFocused, false, anyCardFocused, rapid)
             if (selectedIndex in renderedRows.indices) {
                 val curRef = renderedRows[selectedIndex]
-                applyCardBorderAndAlpha(curRef, curRef.cardView.hasFocus(), true, anyCardFocused, rapid)
+                val curFocused = curRef === knownFocusedRef || curRef.cardView.hasFocus()
+                applyCardBorderAndAlpha(curRef, curFocused, true, anyCardFocused, rapid)
             }
         } else {
             val curSelectedRef = renderedRows.getOrNull(selectedIndex)
             for (r in activeCards) {
-                applyCardBorderAndAlpha(r, r.cardView.hasFocus(), r === curSelectedRef, anyCardFocused, rapid)
+                val isFocused = r === knownFocusedRef || r.cardView.hasFocus()
+                applyCardBorderAndAlpha(r, isFocused, r === curSelectedRef, anyCardFocused, rapid)
             }
         }
         borderStateDirty = false
@@ -1722,32 +1795,94 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun animateCardFocus(
+        ref: PosterCardRef,
+        focused: Boolean,
+        targetScale: Float = CARD_FOCUS_SCALE,
+        focusedElevationDp: Int = CARD_FOCUS_ELEVATION_DP,
+        rapid: Boolean = false
+    ) {
+        val card = ref.cardView
+        val desiredScale = if (focused) targetScale else 1f
+        val targetElev = if (focused) dp(focusedElevationDp).toFloat() else 0f
+        if (card.elevation != targetElev) {
+            card.elevation = targetElev
+        }
+        // frontWrap carries the rounded ViewOutlineProvider, so elevating it too renders the rounded gold halo.
+        if (ref.frontWrap.elevation != targetElev) {
+            ref.frontWrap.elevation = targetElev
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val spotColor = if (focused && focusedElevationDp >= 10) 0xCCF9BA17.toInt() else 0xFF000000.toInt()
+            val ambientColor = if (focused && focusedElevationDp >= 10) 0x66F9BA17.toInt() else 0xFF000000.toInt()
+            if (card.outlineSpotShadowColor != spotColor) card.outlineSpotShadowColor = spotColor
+            if (card.outlineAmbientShadowColor != ambientColor) card.outlineAmbientShadowColor = ambientColor
+            if (ref.frontWrap.outlineSpotShadowColor != spotColor) ref.frontWrap.outlineSpotShadowColor = spotColor
+            if (ref.frontWrap.outlineAmbientShadowColor != ambientColor) ref.frontWrap.outlineAmbientShadowColor = ambientColor
+        }
+        if (rapid) {
+            card.animate().cancel()
+            ref.scaleTarget = desiredScale
+            if (card.scaleX != desiredScale) card.scaleX = desiredScale
+            if (card.scaleY != desiredScale) card.scaleY = desiredScale
+            return
+        }
+        if (ref.scaleTarget == desiredScale &&
+            kotlin.math.abs(card.scaleX - desiredScale) < 0.002f &&
+            kotlin.math.abs(card.scaleY - desiredScale) < 0.002f
+        ) {
+            return
+        }
+        ref.scaleTarget = desiredScale
+        card.animate().cancel()
+        card.animate()
+            .scaleX(desiredScale)
+            .scaleY(desiredScale)
+            .setDuration(if (focused) 185L else 150L)
+            .setInterpolator(focusInterpolator)
+            .start()
+    }
+
     private fun ensureVisibleWithMargin(card: View, shelf: ShelfRef? = null, instant: Boolean = false) {
         ensureVisibleRunnable?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable {
-            ensureVisibleRunnable = null
-            if (isFinishing || isDestroyed || card.parent == null) return@Runnable
-            val targetShelf = shelf
-                ?: renderedShelves.firstOrNull { it.category == activeCategory }
-                ?: return@Runnable
-            val hScroll = targetShelf.rowScroll
-            val scrollLeft = hScroll.scrollX
-            val scrollWidth = hScroll.width
-            if (scrollWidth > 0) {
-                val margin = dp(48)
-                val cardLeft = card.left
-                val cardRight = card.right
-                val targetX = when {
-                    cardLeft - margin < scrollLeft -> (cardLeft - margin).coerceAtLeast(0)
-                    cardRight + margin > scrollLeft + scrollWidth -> (cardRight + margin - scrollWidth).coerceAtLeast(0)
-                    else -> return@Runnable
-                }
-                if (instant) {
-                    hScroll.scrollTo(targetX, 0)
+        ensureVisibleRunnable = null
+        val scrollNow: () -> Boolean = {
+            if (isFinishing || isDestroyed || card.parent == null) {
+                true
+            } else {
+                val targetShelf = shelf
+                    ?: renderedShelves.firstOrNull { it.category == activeCategory }
+                val hScroll = targetShelf?.rowScroll
+                val scrollWidth = hScroll?.width ?: 0
+                if (hScroll != null && scrollWidth > 0 && card.width > 0) {
+                    val scrollLeft = hScroll.scrollX
+                    val margin = dp(48)
+                    val cardLeft = card.left
+                    val cardRight = card.right
+                    val targetX = when {
+                        cardLeft - margin < scrollLeft -> (cardLeft - margin).coerceAtLeast(0)
+                        cardRight + margin > scrollLeft + scrollWidth -> (cardRight + margin - scrollWidth).coerceAtLeast(0)
+                        else -> -1
+                    }
+                    if (targetX >= 0) {
+                        if (instant) {
+                            hScroll.scrollTo(targetX, 0)
+                        } else {
+                            hScroll.smoothScrollTo(targetX, 0)
+                        }
+                    }
+                    true
                 } else {
-                    hScroll.smoothScrollTo(targetX, 0)
+                    false
                 }
             }
+        }
+        if (instant && scrollNow()) {
+            return
+        }
+        val task = Runnable {
+            ensureVisibleRunnable = null
+            scrollNow()
         }
         ensureVisibleRunnable = task
         mainHandler.post(task)
@@ -1847,6 +1982,11 @@ class MainActivity : Activity() {
         categoryTabs.clear()
         categoryTabLabels.clear()
         renderedShelves.clear()
+        for (r in renderedRows) {
+            r.alphaAnimator?.cancel()
+            r.alphaAnimator = null
+            r.cardView.animate().cancel()
+        }
         renderedRows.clear()
         borderStateDirty = true
         lastBorderSelectedIdx = -1
@@ -3100,6 +3240,11 @@ class MainActivity : Activity() {
         categoryTabs.clear()
         categoryTabLabels.clear()
         renderedShelves.clear()
+        for (r in renderedRows) {
+            r.alphaAnimator?.cancel()
+            r.alphaAnimator = null
+            r.cardView.animate().cancel()
+        }
         renderedRows.clear()
         borderStateDirty = true
         lastBorderSelectedIdx = -1
@@ -3226,6 +3371,7 @@ class MainActivity : Activity() {
 
             entriesInShelf.forEachIndexed { localIdx, displayEntry ->
                 val ref = createPosterCard(displayEntry, globalIndex, generation, retryTmdb)
+                ref.shelfIndex = localIdx
                 globalIndex++
                 renderedRows.add(ref)
                 shelfRef.cardRefs.add(ref)
@@ -3317,7 +3463,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun selectItem(index: Int, forceBackdrop: Boolean = false): ShelfRef? {
+    private fun selectItem(
+        index: Int,
+        forceBackdrop: Boolean = false,
+        knownFocusedRef: PosterCardRef? = null
+    ): ShelfRef? {
         val ref = renderedRows.getOrNull(index) ?: return null
         val nowMs = SystemClock.uptimeMillis()
         val isRapidScroll = !forceBackdrop && lastSelectAtMs > 0L && (nowMs - lastSelectAtMs) < 170L
@@ -3329,7 +3479,11 @@ class MainActivity : Activity() {
         val activeShelf = renderedShelves.firstOrNull { it.category == displayEntry.category }
             ?: renderedShelves.firstOrNull { sr -> sr.cardRefs.any { it === ref } }
         if (activeShelf != null) {
-            val localIdx = activeShelf.cardRefs.indexOf(ref)
+            val localIdx = if (ref.shelfIndex in activeShelf.cardRefs.indices && activeShelf.cardRefs[ref.shelfIndex] === ref) {
+                ref.shelfIndex
+            } else {
+                activeShelf.cardRefs.indexOf(ref)
+            }
             if (localIdx >= 0) {
                 lastSelectedInShelf[activeShelf.category] = localIdx
                 updateBackdropParallax(localIdx, activeShelf.cardRefs.size, rapid = isRapidScroll)
@@ -3356,9 +3510,13 @@ class MainActivity : Activity() {
         if (displayEntry.isGroupedShow) {
             clearFocusedEndTime()
         } else {
-            setFocusedEndTime(item.path, heroEndsAt, dur)
+            setFocusedEndTime(item.path, heroEndsAt, dur, rapid = isRapidScroll)
         }
-        updatePosterSelectionBorders(forceFull = categoryChanged || forceBackdrop, rapid = isRapidScroll)
+        updatePosterSelectionBorders(
+            forceFull = categoryChanged || forceBackdrop,
+            rapid = isRapidScroll,
+            knownFocusedRef = knownFocusedRef
+        )
         if (categoryChanged) {
             rebuildRowFocusChain()
         } else {
@@ -3490,30 +3648,72 @@ class MainActivity : Activity() {
         isIdleShowcaseActive = true
         stopHoverPreview()
 
-        val fadeMs = 560L
-        val chromeViews = listOf(header, heroSubtitle, heroMetaRow, heroOverview, heroActions, categoryBarShell)
-        for (v in chromeViews) {
+        // Keep header (square app icon + WIESFLIX wordmark) gracefully visible in idle mode;
+        // gently fade out only secondary header controls if they happened to be revealed.
+        hideStorageRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideStorageRunnable = null
+        val secondaryHeaderViews = listOf(subtitle, headerMetaDivider, storageWidget, refreshButton)
+        for (v in secondaryHeaderViews) {
+            if (v.alpha > 0.01f) {
+                v.animate().cancel()
+                v.animate()
+                    .setStartDelay(0L)
+                    .alpha(0f)
+                    .setDuration(1100L)
+                    .setInterpolator(idleEaseInterpolator)
+                    .start()
+            }
+        }
+
+        if (::idleBrandScrim.isInitialized) {
+            idleBrandScrim.animate().cancel()
+            idleBrandScrim.animate()
+                .setStartDelay(0L)
+                .alpha(0.82f)
+                .setDuration(1500L)
+                .setInterpolator(idleEaseInterpolator)
+                .start()
+        }
+
+        // Unhurried, staggered cinema dissolve so elements drift away smoothly rather than snapping off.
+        val fastDriftViews = listOf(heroActions, categoryBarShell)
+        for (v in fastDriftViews) {
             v.animate().cancel()
             v.animate()
+                .setStartDelay(0L)
                 .alpha(0f)
-                .setDuration(fadeMs)
-                .setInterpolator(focusInterpolator)
+                .translationY(dp(10).toFloat())
+                .setDuration(1150L)
+                .setInterpolator(idleEaseInterpolator)
+                .start()
+        }
+
+        val textDissolveViews = listOf(heroSubtitle, heroMetaRow, heroOverview)
+        for (v in textDissolveViews) {
+            v.animate().cancel()
+            v.animate()
+                .setStartDelay(120L)
+                .alpha(0f)
+                .setDuration(1300L)
+                .setInterpolator(idleEaseInterpolator)
                 .start()
         }
 
         shelfHost.animate().cancel()
         shelfHost.animate()
+            .setStartDelay(180L)
             .alpha(0f)
-            .translationY(dp(18).toFloat())
-            .setDuration(fadeMs)
-            .setInterpolator(focusInterpolator)
+            .translationY(dp(24).toFloat())
+            .setDuration(1400L)
+            .setInterpolator(idleEaseInterpolator)
             .start()
 
         backdropScrim.animate().cancel()
         backdropScrim.animate()
+            .setStartDelay(0L)
             .alpha(0.38f)
-            .setDuration(720L)
-            .setInterpolator(focusInterpolator)
+            .setDuration(1750L)
+            .setInterpolator(idleEaseInterpolator)
             .start()
 
         // Gently glide the title logo/wordmark down to sit cleanly near the bottom-left edge.
@@ -3525,11 +3725,17 @@ class MainActivity : Activity() {
             }
             heroTitleSlot.animate().cancel()
             heroTitleSlot.animate()
+                .setStartDelay(140L)
                 .alpha(1f)
                 .translationY(deltaY)
-                .setDuration(680L)
-                .setInterpolator(focusInterpolator)
+                .setDuration(1550L)
+                .setInterpolator(idleEaseInterpolator)
                 .start()
+        }
+
+        // Start the calm Netflix-style WIESFLIX -> W -> erase -> write -> unfold idle loop.
+        if (::brandWordmark.isInitialized) {
+            brandWordmark.startIdleLoop(initialDelayMs = 2400L)
         }
 
         // Subtle, slow Ken Burns breathing zoom on the full-screen artwork.
@@ -3559,26 +3765,51 @@ class MainActivity : Activity() {
         isIdleShowcaseActive = false
         idleKenBurnsAnimator?.cancel()
         idleKenBurnsAnimator = null
+        if (::brandWordmark.isInitialized) {
+            brandWordmark.stopAndRestore()
+        }
         if (!wasActive) return
 
-        val fadeMs = if (animate) 260L else 0L
-        val chromeViews = listOf(header, heroSubtitle, heroMetaRow, heroOverview, heroActions, categoryBarShell)
+        val fadeMs = if (animate) 340L else 0L
+        if (::idleBrandScrim.isInitialized) {
+            idleBrandScrim.animate().cancel()
+            if (animate) {
+                idleBrandScrim.animate()
+                    .setStartDelay(0L)
+                    .alpha(0f)
+                    .setDuration(fadeMs)
+                    .setInterpolator(focusInterpolator)
+                    .start()
+            } else {
+                idleBrandScrim.alpha = 0f
+            }
+        }
+
+        if (::refreshButton.isInitialized && refreshButton.hasFocus()) {
+            setHeaderControlsVisible(true)
+        }
+
+        val chromeViews = listOf(heroSubtitle, heroMetaRow, heroOverview, heroActions, categoryBarShell)
         for (v in chromeViews) {
             v.animate().cancel()
             if (animate) {
                 v.animate()
+                    .setStartDelay(0L)
                     .alpha(1f)
+                    .translationY(0f)
                     .setDuration(fadeMs)
                     .setInterpolator(focusInterpolator)
                     .start()
             } else {
                 v.alpha = 1f
+                v.translationY = 0f
             }
         }
 
         shelfHost.animate().cancel()
         if (animate) {
             shelfHost.animate()
+                .setStartDelay(0L)
                 .alpha(1f)
                 .translationY(0f)
                 .setDuration(fadeMs)
@@ -3592,6 +3823,7 @@ class MainActivity : Activity() {
         backdropScrim.animate().cancel()
         if (animate) {
             backdropScrim.animate()
+                .setStartDelay(0L)
                 .alpha(1f)
                 .setDuration(fadeMs)
                 .setInterpolator(focusInterpolator)
@@ -3604,6 +3836,7 @@ class MainActivity : Activity() {
             heroTitleSlot.animate().cancel()
             if (animate) {
                 heroTitleSlot.animate()
+                    .setStartDelay(0L)
                     .alpha(1f)
                     .translationY(0f)
                     .setDuration(fadeMs)
@@ -3616,8 +3849,10 @@ class MainActivity : Activity() {
         }
 
         if (::ambientBackdropBack.isInitialized) {
+            ambientBackdropBack.animate().cancel()
             if (animate) {
                 ambientBackdropBack.animate()
+                    .setStartDelay(0L)
                     .scaleX(BACKDROP_REST_SCALE)
                     .scaleY(BACKDROP_REST_SCALE)
                     .setDuration(380L)
@@ -3629,8 +3864,10 @@ class MainActivity : Activity() {
             }
         }
         if (::ambientBackdropFront.isInitialized) {
+            ambientBackdropFront.animate().cancel()
             if (animate) {
                 ambientBackdropFront.animate()
+                    .setStartDelay(0L)
                     .scaleX(BACKDROP_REST_SCALE)
                     .scaleY(BACKDROP_REST_SCALE)
                     .setDuration(380L)
@@ -4059,11 +4296,14 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
 
+        val cardOuterRadiusPx = dp(CARD_CORNER_RADIUS_DP).toFloat()
+        val stackStrokeCornerPx = (cardOuterRadiusPx - dp(1) * 0.5f).coerceAtLeast(0f)
+
         // Subtle Netflix-style peeking cards behind a stacked TV show poster.
         val stackBack2 = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = stackStrokeCornerPx
                 setColor(0xFF1E1E26.toInt())
                 setStroke(dp(1), 0x33FFFFFF)
             }
@@ -4074,7 +4314,7 @@ class MainActivity : Activity() {
         val stackBack1 = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = stackStrokeCornerPx
                 setColor(0xFF24242E.toInt())
                 setStroke(dp(1), 0x44FFFFFF)
             }
@@ -4100,12 +4340,12 @@ class MainActivity : Activity() {
         val frontWrap = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = cardOuterRadiusPx
                 setColor(0xD9141418.toInt())
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, cardOuterRadiusPx)
                 }
             }
             clipToOutline = true
@@ -4178,7 +4418,7 @@ class MainActivity : Activity() {
         frontWrap.addView(inner, FrameLayout.LayoutParams(-1, -1))
 
         val borderView = View(this).apply {
-            background = thumbBorderDrawable(focused = false)
+            background = borderDrawableForState(0)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         frontWrap.addView(borderView, FrameLayout.LayoutParams(-1, -1))
@@ -4197,7 +4437,8 @@ class MainActivity : Activity() {
             borderView = borderView,
             badgeLabel = badgeLabel,
             fallbackFooter = fallbackFooter,
-            fallbackTitle = fallbackTitle
+            fallbackTitle = fallbackTitle,
+            borderState = 0
         )
         updateCardBadge(ref, effectiveDuration)
 
@@ -4208,12 +4449,13 @@ class MainActivity : Activity() {
                 openInTclPlayer(displayEntry.primaryItem)
             }
         }
-        card.setOnFocusChangeListener { v, focused ->
-            animateFocus(v, focused, targetScale = 1.075f, focusedElevationDp = 18)
+        card.setOnFocusChangeListener { _, focused ->
             if (focused) {
                 focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusLostCheckRunnable = null
-                val shelfNow = selectItem(index)
+                // Run selectItem first so lastIsRapidScroll reflects this keypress before zoom/scroll run.
+                val shelfNow = selectItem(index, knownFocusedRef = ref)
+                animateCardFocus(ref, focused = true, rapid = lastIsRapidScroll)
                 ensureVisibleWithMargin(card, shelf = shelfNow, instant = lastIsRapidScroll)
                 val metaNow = videoMetaCache[cacheKey(item)]
                 val durNow = if (item.durationMs > 0L) item.durationMs else metaNow?.durationMs ?: 0L
@@ -4224,6 +4466,7 @@ class MainActivity : Activity() {
                 }
             } else {
                 if (activePreviewThumb === previewThumb) stopHoverPreview()
+                animateCardFocus(ref, focused = false, rapid = lastIsRapidScroll)
                 applyCardBorderAndAlpha(ref, isFocused = false, isSelected = index == selectedIndex, anyCardFocused = true, rapid = lastIsRapidScroll)
                 focusLostCheckRunnable?.let { mainHandler.removeCallbacks(it) }
                 val checkTask = Runnable {
@@ -6440,15 +6683,21 @@ class MainActivity : Activity() {
         mainHandler.post(endTimeTicker)
     }
 
-    private fun setFocusedEndTime(path: String, label: TextView, durationMs: Long) {
+    private fun setFocusedEndTime(path: String, label: TextView, durationMs: Long, rapid: Boolean = false) {
         focusedCardPath = path
         focusedCardEndsAtLabel = label
         focusedCardDurationMs = durationMs
-        label.animate().cancel()
         if (durationMs > 0L) {
             label.text = formatEndTime(durationMs)
-            label.animate().alpha(1f).setDuration(160L).start()
+            if (rapid || label.alpha >= 0.99f) {
+                label.animate().cancel()
+                label.alpha = 1f
+            } else {
+                label.animate().cancel()
+                label.animate().alpha(1f).setDuration(160L).start()
+            }
         } else {
+            label.animate().cancel()
             label.text = ""
             label.alpha = 0f
         }
@@ -7065,4 +7314,453 @@ class MainActivity : Activity() {
         hoverPreviewCycleRunnable = cycleTask
         mainHandler.post(cycleTask)
     }
+
+    private class WiesflixWordmarkView(
+        context: Context,
+        private val linkedIconView: View,
+        private val uiHandler: Handler
+    ) : View(context) {
+
+        private data class LetterSlice(
+            val leftFrac: Float,
+            val rightFrac: Float,
+            val collapseShiftFrac: Float
+        )
+
+        private data class WSeg(
+            val x1: Float,
+            val y1: Float,
+            val x2: Float,
+            val y2: Float,
+            val clipX: Float,
+            val clipW: Float,
+            val strokeWidth: Float,
+            val length: Float,
+            val startFrac: Float,
+            val endFrac: Float
+        )
+
+        private val wordmarkBmp: Bitmap = BitmapFactory.decodeResource(resources, R.drawable.wiesflix_wordmark) ?: Bitmap.createBitmap(444, 152, Bitmap.Config.ARGB_8888)
+        private val aspectRatio: Float = if (wordmarkBmp.height > 0) {
+            wordmarkBmp.width.toFloat() / wordmarkBmp.height.toFloat()
+        } else {
+            444f / 152f
+        }
+
+        // Exact pixel-measured letter splits matching the 444x152 arched gold WIESFLIX drawable.
+        private val slices = arrayOf(
+            LetterSlice(0.0000f, 0.2095f, 0.000f), // W
+            LetterSlice(0.2095f, 0.2725f, -0.115f), // I
+            LetterSlice(0.2725f, 0.3986f, -0.210f), // E
+            LetterSlice(0.3986f, 0.5338f, -0.325f), // S
+            LetterSlice(0.5338f, 0.6577f, -0.440f), // F
+            LetterSlice(0.6577f, 0.7748f, -0.550f), // L
+            LetterSlice(0.7748f, 0.8356f, -0.630f), // I
+            LetterSlice(0.8356f, 1.0000f, -0.720f)  // X
+        )
+
+        private val maskW = 93
+        private val maskH = 152
+        private val wMaskBmp: Bitmap = Bitmap.createBitmap(maskW, maskH, Bitmap.Config.ARGB_8888)
+        private val wMaskCanvas = Canvas(wMaskBmp)
+        private val wMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val dstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val letterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val tipGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val tipGlowShader: RadialGradient = RadialGradient(
+            0f, 0f, 1f,
+            intArrayOf(0xF2FFF7D6.toInt(), 0xA6F9BA17.toInt(), 0x00F9BA17),
+            floatArrayOf(0f, 0.42f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        private val wSegs: Array<WSeg> = run {
+            val specs = arrayOf(
+                floatArrayOf(18.0f, -2f, 32.5f, 140f, 0.0f, 35.0f, 28f),
+                floatArrayOf(33.5f, 140f, 49.5f, -2f, 33.2f, 17.0f, 28f),
+                floatArrayOf(49.5f, -2f, 65.0f, 132f, 48.8f, 16.6f, 28f),
+                floatArrayOf(65.5f, 132f, 81.0f, -2f, 63.8f, 29.2f, 28f)
+            )
+            val lengths = FloatArray(specs.size) { i ->
+                val r = specs[i]
+                kotlin.math.hypot((r[2] - r[0]).toDouble(), (r[3] - r[1]).toDouble()).toFloat()
+            }
+            val total = lengths.sum().coerceAtLeast(1f)
+            var acc = 0f
+            Array(specs.size) { i ->
+                val r = specs[i]
+                val len = lengths[i]
+                val st = acc / total
+                acc += len
+                val en = acc / total
+                WSeg(r[0], r[1], r[2], r[3], r[4], r[5], r[6], len, st, en)
+            }
+        }
+
+        private val srcFull = Rect(0, 0, wordmarkBmp.width, wordmarkBmp.height)
+        private val dstFull = RectF()
+        private val srcW = Rect(0, 0, (wordmarkBmp.width * slices[0].rightFrac).toInt(), wordmarkBmp.height)
+        private val dstW = RectF()
+        private val srcLetter = Rect()
+        private val dstLetter = RectF()
+
+        private val easeOut = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        private val easeTuck = PathInterpolator(0.65f, 0f, 0.35f, 1f)
+
+        private var wProgress = 1f
+        private var tailProgress = 1f
+        private var isExpandingTail = true
+        private var isDrawingW = false
+        private var isErasingW = false
+        private var wBounceScale = 1f
+        private var idleLoopActive = false
+
+        private var activeAnimator: ValueAnimator? = null
+        private var bounceAnimator: ValueAnimator? = null
+        private var iconPulseAnimator: ValueAnimator? = null
+        private val scheduledRunnables = mutableListOf<Runnable>()
+
+        private fun penEase(t: Float): Float {
+            val c = t.coerceIn(0f, 1f)
+            val cubic = if (c < 0.5f) {
+                4f * c * c * c
+            } else {
+                val m = -2f * c + 2f
+                1f - (m * m * m) / 2f
+            }
+            return 0.72f * cubic + 0.28f * c
+        }
+
+        private fun clearPending() {
+            for (r in scheduledRunnables) {
+                uiHandler.removeCallbacks(r)
+            }
+            scheduledRunnables.clear()
+            activeAnimator?.cancel()
+            activeAnimator = null
+            bounceAnimator?.cancel()
+            bounceAnimator = null
+            iconPulseAnimator?.cancel()
+            iconPulseAnimator = null
+        }
+
+        private fun postDelayedTracked(delayMs: Long, block: () -> Unit) {
+            lateinit var task: Runnable
+            task = Runnable {
+                scheduledRunnables.remove(task)
+                if (!wordmarkBmp.isRecycled) {
+                    block()
+                }
+            }
+            scheduledRunnables.add(task)
+            uiHandler.postDelayed(task, delayMs)
+        }
+
+        fun playForwardIntro(delayMs: Long = 220L) {
+            clearPending()
+            idleLoopActive = false
+            wProgress = 0f
+            tailProgress = 0f
+            isExpandingTail = true
+            isDrawingW = false
+            isErasingW = false
+            wBounceScale = 1f
+            linkedIconView.scaleX = 1f
+            linkedIconView.scaleY = 1f
+            invalidate()
+            postDelayedTracked(delayMs) {
+                runWriteThenUnfold(onComplete = null)
+            }
+        }
+
+        fun startIdleLoop(initialDelayMs: Long = 2400L) {
+            clearPending()
+            idleLoopActive = true
+            wProgress = 1f
+            tailProgress = 1f
+            isExpandingTail = true
+            isDrawingW = false
+            isErasingW = false
+            wBounceScale = 1f
+            invalidate()
+            postDelayedTracked(initialDelayMs) {
+                if (idleLoopActive) runIdleCycle()
+            }
+        }
+
+        fun stopAndRestore() {
+            idleLoopActive = false
+            clearPending()
+            wProgress = 1f
+            tailProgress = 1f
+            isExpandingTail = true
+            isDrawingW = false
+            isErasingW = false
+            wBounceScale = 1f
+            linkedIconView.scaleX = 1f
+            linkedIconView.scaleY = 1f
+            invalidate()
+        }
+
+        private fun runIdleCycle() {
+            if (!idleLoopActive) return
+            // 1) Collapse X -> I behind W
+            isExpandingTail = false
+            isDrawingW = false
+            isErasingW = false
+            animateFloat(from = 1f, to = 0f, durationMs = 560L, onUpdate = { v ->
+                tailProgress = v
+                invalidate()
+            }) {
+                if (!idleLoopActive) return@animateFloat
+                // 2) Reverse-write (erase) W top-right -> top-left
+                isErasingW = true
+                animateFloat(from = 1f, to = 0f, durationMs = 680L, usePenEase = true, onUpdate = { v ->
+                    wProgress = v
+                    invalidate()
+                }) {
+                    isErasingW = false
+                    invalidate()
+                    if (!idleLoopActive) return@animateFloat
+                    // 3) Calm breath on just the square app icon
+                    postDelayedTracked(420L) {
+                        if (!idleLoopActive) return@postDelayedTracked
+                        // 4) Write W back live + 5) Unfold I -> X
+                        runWriteThenUnfold {
+                            if (idleLoopActive) {
+                                postDelayedTracked(4600L) {
+                                    if (idleLoopActive) runIdleCycle()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun runWriteThenUnfold(onComplete: (() -> Unit)?) {
+            isDrawingW = true
+            isErasingW = false
+            isExpandingTail = true
+            tailProgress = 0f
+            animateFloat(from = 0f, to = 1f, durationMs = 780L, usePenEase = true, onUpdate = { v ->
+                wProgress = v
+                invalidate()
+            }) {
+                isDrawingW = false
+                triggerWSettleAndIconPulse()
+                animateFloat(from = 0f, to = 1f, durationMs = 580L, onUpdate = { v ->
+                    tailProgress = v
+                    invalidate()
+                }) {
+                    tailProgress = 1f
+                    wProgress = 1f
+                    invalidate()
+                    onComplete?.invoke()
+                }
+            }
+        }
+
+        private fun triggerWSettleAndIconPulse() {
+            bounceAnimator?.cancel()
+            bounceAnimator = ValueAnimator.ofFloat(1f, 1.055f, 0.99f, 1f).apply {
+                duration = 420L
+                interpolator = easeOut
+                addUpdateListener {
+                    wBounceScale = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+            iconPulseAnimator?.cancel()
+            iconPulseAnimator = ValueAnimator.ofFloat(1f, 1.045f, 1f).apply {
+                duration = 460L
+                interpolator = easeOut
+                addUpdateListener {
+                    val s = it.animatedValue as Float
+                    linkedIconView.scaleX = s
+                    linkedIconView.scaleY = s
+                }
+                start()
+            }
+        }
+
+        private fun animateFloat(
+            from: Float,
+            to: Float,
+            durationMs: Long,
+            usePenEase: Boolean = false,
+            onUpdate: (Float) -> Unit,
+            onEnd: () -> Unit
+        ) {
+            activeAnimator?.cancel()
+            var canceled = false
+            val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs
+                addUpdateListener {
+                    val raw = it.animatedValue as Float
+                    val e = if (usePenEase) penEase(raw) else raw
+                    onUpdate(from + (to - from) * e)
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        canceled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (activeAnimator === animation) {
+                            activeAnimator = null
+                        }
+                        if (!canceled) onEnd()
+                    }
+                })
+            }
+            activeAnimator = anim
+            anim.start()
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val hMode = MeasureSpec.getMode(heightMeasureSpec)
+            val hSize = MeasureSpec.getSize(heightMeasureSpec)
+            val h = if (hMode == MeasureSpec.EXACTLY || hMode == MeasureSpec.AT_MOST) {
+                hSize
+            } else {
+                (31f * resources.displayMetrics.density).toInt()
+            }
+            val w = (h * aspectRatio + 0.5f).toInt()
+            setMeasuredDimension(w, h)
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            dstFull.set(0f, 0f, w.toFloat(), h.toFloat())
+            dstW.set(0f, 0f, w * slices[0].rightFrac, h.toFloat())
+        }
+
+        override fun onDetachedFromWindow() {
+            idleLoopActive = false
+            clearPending()
+            linkedIconView.scaleX = 1f
+            linkedIconView.scaleY = 1f
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f || wordmarkBmp.isRecycled) return
+
+            // Fast zero-seam path at rest.
+            if (wProgress >= 0.999f && tailProgress >= 0.999f && kotlin.math.abs(wBounceScale - 1f) < 0.001f) {
+                canvas.drawBitmap(wordmarkBmp, srcFull, dstFull, bitmapPaint)
+                return
+            }
+
+            // Draw trailing 7 letters (I E S F L I X) cascading behind W.
+            if (tailProgress > 0.001f) {
+                val bw = wordmarkBmp.width
+                val bh = wordmarkBmp.height
+                val totalTrail = slices.size - 1
+                for (i in totalTrail downTo 1) {
+                    val slice = slices[i]
+                    val orderIdx = if (isExpandingTail) (i - 1) else (totalTrail - i)
+                    val staggerStart = orderIdx * 0.068f
+                    val span = 0.58f
+                    val rawLocal = ((if (isExpandingTail) tailProgress else (1f - tailProgress)) - staggerStart) / span
+                    val clamped = rawLocal.coerceIn(0f, 1f)
+                    val eased = if (isExpandingTail) {
+                        easeOut.getInterpolation(clamped)
+                    } else {
+                        1f - easeTuck.getInterpolation(clamped)
+                    }
+                    if (eased <= 0.005f) continue
+
+                    val leftPx = slice.leftFrac * w
+                    val rightPx = slice.rightFrac * w
+                    val sliceW = rightPx - leftPx
+                    val shiftX = slice.collapseShiftFrac * w * (1f - eased)
+                    val scaleX = 0.72f + 0.28f * eased
+                    val scaleY = 0.95f + 0.05f * eased
+                    val centerY = h * 0.52f
+                    val halfH = (h * 0.5f) * scaleY
+
+                    srcLetter.set((slice.leftFrac * bw).toInt(), 0, (slice.rightFrac * bw).toInt(), bh)
+                    dstLetter.set(
+                        leftPx + shiftX,
+                        centerY - halfH,
+                        leftPx + shiftX + sliceW * scaleX,
+                        centerY + halfH
+                    )
+                    letterPaint.alpha = (255f * (eased * 1.15f).coerceIn(0f, 1f)).toInt()
+                    canvas.drawBitmap(wordmarkBmp, srcLetter, dstLetter, letterPaint)
+                }
+            }
+
+            // Draw the arched gold "W" with optional 4-stroke handwriting mask + warm tip glow.
+            if (wProgress > 0.001f) {
+                val pivotX = dstW.width() * 0.52f
+                val pivotY = h * 0.52f
+                val hasBounce = kotlin.math.abs(wBounceScale - 1f) >= 0.001f
+                if (hasBounce) {
+                    canvas.save()
+                    canvas.scale(wBounceScale, wBounceScale, pivotX, pivotY)
+                }
+                if (wProgress >= 0.999f) {
+                    canvas.drawBitmap(wordmarkBmp, srcW, dstW, bitmapPaint)
+                } else {
+                    wMaskBmp.eraseColor(Color.TRANSPARENT)
+                    for (seg in wSegs) {
+                        val local = ((wProgress - seg.startFrac) / (seg.endFrac - seg.startFrac)).coerceIn(0f, 1f)
+                        if (local <= 0f) continue
+                        wMaskPaint.strokeWidth = seg.strokeWidth
+                        wMaskCanvas.save()
+                        wMaskCanvas.clipRect(seg.clipX, 0f, seg.clipX + seg.clipW, maskH.toFloat())
+                        val ex = seg.x1 + (seg.x2 - seg.x1) * local
+                        val ey = seg.y1 + (seg.y2 - seg.y1) * local
+                        wMaskCanvas.drawLine(seg.x1, seg.y1, ex, ey, wMaskPaint)
+                        wMaskCanvas.restore()
+                    }
+                    val saved = canvas.saveLayer(dstW, null)
+                    canvas.drawBitmap(wordmarkBmp, srcW, dstW, bitmapPaint)
+                    canvas.drawBitmap(wMaskBmp, null, dstW, dstInPaint)
+                    canvas.restoreToCount(saved)
+
+                    if ((isDrawingW || isErasingW) && wProgress in 0.02f..0.98f) {
+                        var tipX = 18f
+                        var tipY = 0f
+                        for (seg in wSegs) {
+                            if (wProgress <= seg.endFrac || seg === wSegs.last()) {
+                                val l = ((wProgress - seg.startFrac) / (seg.endFrac - seg.startFrac)).coerceIn(0f, 1f)
+                                tipX = seg.x1 + (seg.x2 - seg.x1) * l
+                                tipY = seg.y1 + (seg.y2 - seg.y1) * l
+                                break
+                            }
+                        }
+                        val edgeFade = (kotlin.math.min(wProgress, 1f - wProgress) / 0.12f).coerceIn(0f, 1f)
+                        val sx = dstW.width() / maskW.toFloat()
+                        val sy = h / maskH.toFloat()
+                        val glowR = (if (isDrawingW) 20f else 17f) * sy
+                        canvas.save()
+                        canvas.translate(tipX * sx, tipY * sy)
+                        canvas.scale(glowR, glowR)
+                        tipGlowPaint.shader = tipGlowShader
+                        tipGlowPaint.alpha = (230f * edgeFade).toInt()
+                        canvas.drawCircle(0f, 0f, 1f, tipGlowPaint)
+                        canvas.restore()
+                    }
+                }
+                if (hasBounce) {
+                    canvas.restore()
+                }
+            }
+        }
+    }
+
 }

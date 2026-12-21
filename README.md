@@ -1,6 +1,27 @@
-# Wiesflix (Movies TV app) v4.10
+# Wiesflix (Movies TV app) v4.12
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.12 changes (Animated Wiesflix wordmark on startup & idle, smoother idle fade-out)
+- **Kept app icon & `WIESFLIX` wordmark visible during idle full-screen mode:** Added a soft top-left corner shade (`idleBrandScrim`) that fades in gently over bright artwork while leaving the square icon and wordmark anchored cleanly at the top-left (secondary header controls still fade away).
+- **Netflix-style `WIESFLIX` stroke animation:** Replaced the static header `ImageView` with a custom `WiesflixWordmarkView` built directly from the arched gold `wiesflix_wordmark` drawable (`mdpi`–`xxxhdpi` safe, zero seams at rest).
+  - **On app startup:** Runs the forward intro live—the arched gold **W** draws itself stroke-by-stroke across all 4 strokes with a subtle warm-gold tip glow, settles with a soft icon pulse, and unfolds **I → X** into **WIESFLIX**.
+  - **During idle showcase:** Calmly loops the full choreography—**X → I** cascade behind **W**, **W** reverse-erases itself back to top-left, pauses briefly on just the square app icon, then writes **W** back and unfolds **WIESFLIX** again (canceling immediately and snapping back cleanly on any remote keypress).
+- **Smoother, less hasty idle fade-out:** Replaced the abrupt `560ms` ease-out exit with an unhurried cinema curve (`PathInterpolator(0.35, 0, 0.25, 1)`) and staggered `1.15s–1.75s` dissolves across actions/tabs, hero metadata, poster shelf, title glide, and backdrop scrim (while keeping wake-up crisp at `340ms`).
+
+## Previous v4.11 changes
+
+## v4.11 changes (Flush border corner radius, restored card zoom & even snappier fast scrolling)
+- **Fixed yellow focus border corner radius mismatch:** `GradientDrawable` strokes inset by `strokeWidth / 2` and keep `cornerRadius` on the inset path, which previously made the `3dp` gold border curve tighter (`11.5dp` outer radius) than `frontWrap`'s `10dp` `clipToOutline`, letting the card artwork poke out at all 4 corners. `thumbBorderDrawable()` and stacked TV card backs now subtract half the stroke width from the radius so the outer border edge sits flush with the card corners on every density.
+- **Fixed selected card zoom not animating:** Previously `applyCardBorderAndAlpha()` called `r.cardView.animate().cancel()` right after `animateFocus()` started `scaleX`/`scaleY` (`1.075×`), canceling the zoom animation immediately on every focus change. Alpha dimming now runs on its own tracked `ObjectAnimator` per card while `animateCardFocus()` handles `scaleX`/`scaleY` cleanly—and also elevates `frontWrap` (which owns the rounded outline) so the warm rounded gold shadow halo renders properly on Android 9+.
+- **Kept & sharpened rapid D-pad scrolling:** Preserved all v4.9 O(1) fast-scroll optimizations and tightened them further for large SSD libraries:
+  - Evaluates `selectItem()` before `animateCardFocus()` so rapid repeat detection is accurate on the current keypress.
+  - Snaps both `scale` and `alpha` cleanly during rapid key holds (zero overlapping GPU animator churn, while keeping the focused card visibly zoomed at `1.075×`), and snaps the previous transition card down immediately on hold start.
+  - Eliminated the O(N) `hasFocus()` scan on card focus changes (`knownFocusedRef`) and O(N) `indexOf()` parallax lookup (`ref.shelfIndex`).
+  - Made rapid `ensureVisibleWithMargin()` call `scrollTo()` synchronously on the same frame when already laid out (no extra frame lag).
+  - Reuses the cached idle `ConstantState` border drawable during initial card creation and skips redundant `"Ends [time]"` fade animations while scrolling rapidly.
+
+## Previous v4.10 changes
 
 ## v4.10 changes (Netflix-style gold wordmark & idle full-screen showcase mode)
 - **Netflix-style `WIESFLIX` wordmark (Option C):** Replaced the plain header text with the crisp, arched `#F9BA17` wordmark with baked soft shadow across `mdpi` / `hdpi` / `xhdpi` / `xxhdpi` / `xxxhdpi` drawables, sitting vertically centered next to the square app icon.

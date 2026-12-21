@@ -4465,13 +4465,13 @@ class MainActivity : Activity() {
                 clone.cardView.layoutParams.width,
                 dp(180)
             ).apply { rightMargin = gapPx }
-            rowList.addView(clone.cardView, lp, insertIdx)
+            rowList.addView(clone.cardView, insertIdx, lp)
             insertIdx++
         }
         rowList.addView(
             leftDivider,
-            LinearLayout.LayoutParams(dividerW, dp(180)).apply { rightMargin = gapPx },
-            insertIdx
+            insertIdx,
+            LinearLayout.LayoutParams(dividerW, dp(180)).apply { rightMargin = gapPx }
         )
 
         // Ensure the real last card now has the standard gap before rightDivider.

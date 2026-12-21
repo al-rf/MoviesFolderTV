@@ -1,6 +1,12 @@
-# Wiesflix (Movies TV app) v4.14
+# Wiesflix (Movies TV app) v4.15
 
 Simple Android TV movie, TV show & personal video browser for `/sdcard/Movies` and mounted USB drives (keeps package name `com.example.moviesfoldertv`).
+
+## v4.15 changes (Removed carousel scrolling; kept centered gold focus glow)
+- **Removed all carousel functionality:** Stripped mirror clones, wrap dividers, wrap hint pill, focus normalization, and wrap-around logic so every shelf is once again a clean, simple linear row (no extra views or edge behavior).
+- **Kept centered warm-gold focus glow & all visual/scrolling fixes:** Preserved the symmetric `CardGlowDrawable` glow behind focused cards, unclipped concentric `CardBorderDrawable` borders, `1.075×` zoom, fast O(1) D-pad scrolling, and animated `WiesflixWordmarkView` startup/idle choreography.
+
+## Previous v4.14 changes
 
 ## v4.14 changes (Centered gold focus glow & true physical endless carousel)
 - **Fixed off-center yellow focus glow:** On Android 9+, elevating `frontWrap` with `outlineSpotShadowColor` used RenderThread's fixed center overhead spotlight, shifting the yellow glow sideways on left and right cards. Focused cards now keep `frontWrap`/`borderView` at `elevation = 0f` (keeping `card.elevation` purely for Z-ordering over neighbors) and render a dedicated hardware-accelerated `CardGlowDrawable` behind the card—10 concentric rounded-rect layers with smooth radial falloff, 100% dead-center on every card regardless of screen position (API 23–35 safe, cached via `ConstantState`).
